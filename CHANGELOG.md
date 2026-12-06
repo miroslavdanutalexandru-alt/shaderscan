@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.0.3 (2026-12-06)
+
+`r1d3d12` back end (Resistance: Fall of Man): matches the fragment shader text of the port's test/all-fixes builds
+(0.3.2+), where 15% of the port's shared shader list (`shaderseed\pso_seed_r1.txt`, 264 of 1732 pipelines, 60
+fragment shaders) could not be built from the game files and compiled during play instead.
+
+- `third_party\rfom_translators`: `rsx_fp_decompiler.c` / `.h` from the port's current sources. Shadow-map
+  compares now use the map-space taps (`RFOM_SHADOW_TAPS`, on by default in the port): the text spells the guest's
+  RSX address mode per axis, so a variant carries it (`s<unit>.<func>.<linear>.<unnorm>.<wrap_s>.<wrap_t>`; the
+  4-field form is the old text). `--learn` reads the modes back from recorded `.hlsl` files; `RSX_RES_SCALE`
+  rescaling handles the inline unnormalised size of the new text.
+- `profiles\r1_profile.inc` re-learned from a full playthrough cache (1971 states).
+- Measured with `--learn -` (embedded profile only, a fresh install): the port's shared shader list goes from
+  1468 / 1732 (84.8%) to 1728 / 1732 (99.8%) buildable pipelines. The 3 shaders left use texel-addressed sizes of
+  one window resolution.
+- The stamp gets an `fptext 2` line; `--check` asks for one rescan of R1 caches written without it.
 ## v1.0.2 (2026-11-23)
 
 `rpcs3` back end (Resistance 2 / 3): fragment variants for the two control bits RPCS3 sets from draw state.

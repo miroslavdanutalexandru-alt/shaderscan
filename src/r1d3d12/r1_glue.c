@@ -114,6 +114,7 @@ int r1_fp_hlsl(const uint8_t* ucode, const r1_fp_variant* v, char* hlsl, uint32_
     for (int u = 0; u < 16; u++) {
         shadow[u].enabled = v->shadow[u][0]; shadow[u].func = v->shadow[u][1];
         shadow[u].linear = v->shadow[u][2]; shadow[u].unnormalized = v->shadow[u][3];
+        shadow[u].exact = v->shadow_addr[u][0]; shadow[u].wrap_s = v->shadow_addr[u][1]; shadow[u].wrap_t = v->shadow_addr[u][2];
         anyx |= v->expand[u]; anys |= shadow[u].enabled;
     }
     { static int ks = -1; if (ks < 0) { const char* e = getenv("RSX_FP_KSLOTS"); ks = e ? atoi(e) : 1; }

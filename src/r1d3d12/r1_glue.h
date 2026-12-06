@@ -30,6 +30,9 @@ typedef struct r1_fp_variant {
      * border colour per unit (U axis bit 8+u, V axis bit 32+u), and the mirror flags rsx_sampb folds in per unit */
     uint64_t fpx;
     uint8_t bmirror[16];
+    /* rsx_fp_shadow_desc exact, wrap_s, wrap_t: the port's map-space shadow taps (RFOM_SHADOW_TAPS, default on since
+     * 0.3.2), which spell the guest's RSX address mode (1 wrap .. 8 mirror-once clamp) per axis into the text */
+    uint8_t shadow_addr[16][3];
 } r1_fp_variant;
 
 /* Fragment program -> HLSL exactly as vp_get_fp_pso builds it (debug hooks off). ucode is guest memory
