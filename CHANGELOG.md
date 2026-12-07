@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.0.6 (unreleased)
+
+`r1d3d12` back end (Resistance: Fall of Man): matches the port's `RSX_FP_FINITE` (default 1, wip/r1-fpfinite): the
+fragment output NaN guard tests the bits (`asuint`) so the driver cannot fold it; +-Inf passes through as on RSX.
+Every fragment shader's text and so cache key changes.
+
+- `third_party\rfom_translators`: `rsx_fp_decompiler.c` / `.h` from the port's wip/r1-fpfinite sources, with the
+  `rsx_fp_finite_force` hook. `RSX_FP_FINITE` is read from the game's settings like the other translator switches.
+- `--learn` also matches recorded fragment shaders made before `RSX_FP_FINITE` (with or without `RSX_FP_PRECISION`).
+- `SHADERSCAN_KEYMAP`: the old fragment texts carry the old guard, and the v1.0.5 text (accuracy switches on, old
+  guard) is mapped as well, so `tools\shader_seed.py rekey` moves a v1.0.5-keyed shared list.
+- Fragment text revision `fptext 5`: `--check` asks for one rescan.
+
 ## v1.0.5 (unreleased)
 
 `r1d3d12` back end (Resistance: Fall of Man): matches the port's graphics accuracy pass (wip/accuracy-gfx), whose

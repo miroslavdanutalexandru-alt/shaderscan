@@ -14,7 +14,7 @@ byte for byte.
 - Source: https://github.com/miroslavdanutalexandru-alt/Resistance-Fall-of-Man-Recomp, a fork of
   https://github.com/Psyykosis/Resistance-Fall-of-Man-Recomp. `rsx_vp_decompiler.*` and `include/` are from commit
   `337e30fcbdbfa15de6e42fb29c6963489c88797c` (branch `dlss-upscaling`); `rsx_ext_state.h` is from the port's
-  v0.3.0-beta sources (shaderscan v1.0.1); `rsx_fp_decompiler.*` from its wip/accuracy-gfx sources (fp16 register precision, `RSX_FP_PRECISION`, and the `rsx_fp_precision_force` hook; shaderscan v1.0.4-acc). Parts of `rsx_ext_state.h` are adapted from
+  v0.3.0-beta sources (shaderscan v1.0.1); `rsx_fp_decompiler.*` from its wip/r1-fpfinite sources (fp16 register precision, `RSX_FP_PRECISION`, the `rsx_fp_precision_force` hook; bit-pattern NaN output guard, `RSX_FP_FINITE`, and the `rsx_fp_finite_force` hook; shaderscan v1.0.6). Parts of `rsx_ext_state.h` are adapted from
   https://github.com/bc160201983/GoW-Ascension-Recomp (MIT, `LICENSE.gow-ascension`; its comments' "THIRD_PARTY.md"
   is the port's notice file).
 - ps3recomp by Ned Heller / sp00nznet.

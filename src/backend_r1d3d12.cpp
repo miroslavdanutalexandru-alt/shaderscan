@@ -60,12 +60,14 @@ namespace shaderscan
 		// compare text is not what the port builds since RFOM_SHADOW_TAPS (map-space taps), so --check asks for one
 		// rescan. 2 = map-space shadow taps (rsx_fp_shadow_desc exact / wrap_s / wrap_t). 4 = graphics accuracy pass
 		// (RSX_FP_PRECISION fp16 registers, RSX_VTX_EXACT GPU-fetch helpers, RSX_GUEST_SAMPLER_ADDR border units).
-		constexpr const char* k_fp_rev = "fptext 4";
+		// 5 = RSX_FP_FINITE (the output NaN guard tests the bits).
+		constexpr const char* k_fp_rev = "fptext 5";
 		// Translator settings that change the generated text (rsx_fp_decompiler.c / vp_get_fp_pso / shc_compile_ex
 		// getenv calls).
 		const char* const k_env_keys[] = { "RSX_RES_SCALE", "RSX_FP_KSLOTS", "RSX_ALPHATEST", "FP_SWAP_RB", "RSX_FP_DEBUG", "RSX_FSR",
 			"RSX_FSR_REACTIVE", "RSX_FP_EXTOPS", "RSX_FP_RFL", "RSX_FOG", "RSX_FLAT_SHADE", "RSX_TWO_SIDE_LIGHT", "RSX_BORDER_COLOR",
-			"RSX_VS_STRICT", "RSX_FP_PRECISION", "RSX_VTX_EXACT", "RSX_GUEST_SAMPLER", "RSX_GUEST_SAMPLER_ADDR", "RSX_S0_POINT" };
+			"RSX_VS_STRICT", "RSX_FP_PRECISION", "RSX_VTX_EXACT", "RSX_GUEST_SAMPLER", "RSX_GUEST_SAMPLER_ADDR", "RSX_S0_POINT",
+			"RSX_FP_FINITE" };
 
 		// ---- the game's environment: run.bat's / settings.bat's `set "K=V"` lines win over this process's ----------
 
@@ -812,11 +814,14 @@ namespace shaderscan
 				static char buf[R1_HLSL_CAP];
 				std::vector<u8> pad;
 				const bool fp_prec = env_int(env, "RSX_FP_PRECISION", 1) != 0;
+				const bool fp_fin = env_int(env, "RSX_FP_FINITE", 1) != 0;
 				const bool vtx_exact = env_int(env, "RSX_VTX_EXACT", 1) != 0;
 				const bool addr_fix = env_int(env, "RSX_GUEST_SAMPLER", 1) != 0 && env_int(env, "RSX_GUEST_SAMPLER_ADDR", 1) != 0;
 				const bool s0pt = env_int(env, "RSX_S0_POINT", 0) != 0;
 				// SHADERSCAN_KEYMAP=<file>: "old new" cache key pairs, the text before the accuracy switches (all off)
-				// against the text now, for re-keying pipeline seed lists (tools\shader_seed.py rekey)
+				// against the text now, for re-keying pipeline seed lists (tools\shader_seed.py rekey). With
+				// RSX_FP_FINITE the old texts have the old guard, and the v1.0.5 text (accuracy on, old guard) is
+				// mapped too
 				std::FILE* keymap = nullptr;
 				if (const char* km = std::getenv("SHADERSCAN_KEYMAP"); km && *km) keymap = std::fopen(km, "w");
 				// seed lists also hold fragment keys recorded at another RSX_RES_SCALE: map those through the same
@@ -882,6 +887,15 @@ namespace shaderscan
 									rsx_fp_precision_force = 0; // a cache made before RSX_FP_PRECISION
 									hit = fp_text(f, v, t) && rec_by_norm.count(shc_key("ps_5_0", t)) != 0;
 									rsx_fp_precision_force = -1;
+								}
+								// a cache made before RSX_FP_FINITE (with or without RSX_FP_PRECISION)
+								for (int pf = -1; !hit && fp_fin && pf <= (fp_prec ? 0 : -1); pf++)
+								{
+									rsx_fp_finite_force = 0;
+									rsx_fp_precision_force = pf;
+									hit = fp_text(f, v, t) && rec_by_norm.count(shc_key("ps_5_0", t)) != 0;
+									rsx_fp_precision_force = -1;
+									rsx_fp_finite_force = -1;
 								}
 								if (hit) exact[f.h].insert(format_variant(v));
 							}
@@ -960,9 +974,12 @@ namespace shaderscan
 						if (keymap)
 						{
 							std::string o;
+							rsx_fp_finite_force = fp_fin ? 0 : -1;
 							rsx_fp_precision_force = 0;
 							if (fp_text(f, old, o)) map_pair("ps_5_0", o, t);
 							rsx_fp_precision_force = -1;
+							if (fp_fin && fp_text(f, v, o)) map_pair("ps_5_0", o, t);
+							rsx_fp_finite_force = -1;
 						}
 						if (!fp_variants.insert(std::to_string(f.h) + format_variant(v)).second) continue;
 						add("ps_5_0", std::move(t));

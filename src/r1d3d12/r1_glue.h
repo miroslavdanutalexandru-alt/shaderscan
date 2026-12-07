@@ -47,6 +47,7 @@ char* r1_gf_text(const char* hlsl, size_t* olen);
  * form, so shaderscan can rebuild the text a cache made before those switches holds. */
 extern int r1_vtx_exact_force;
 extern int rsx_fp_precision_force;
+extern int rsx_fp_finite_force;
 /* rsx_ext_state.h rsx_vsx_patch: the clip-plane (1) / point-sprite (2) / back-colour (4) VS variant of a decompiled
  * program, in place. Returns 0, or -1 (anchors missing: the runtime then uses the plain program). */
 int r1_vsx_patch(char* hlsl, uint32_t cap, uint32_t flags);
