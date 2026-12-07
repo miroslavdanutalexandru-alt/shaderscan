@@ -43,6 +43,10 @@ int r1_fp_hlsl(const uint8_t* ucode, const r1_fp_variant* v, char* out, uint32_t
 int r1_vp_hlsl(const uint8_t* le_words, uint32_t bytes, char* out, uint32_t cap);
 /* The GPU-fetch vertex shader text (gf_make_text). malloc'd, NULL when the program has no VSInput main. */
 char* r1_gf_text(const char* hlsl, size_t* olen);
+/* -1 = the game's switch decides (RSX_VTX_EXACT / RSX_FP_PRECISION); 0 / 1 force the gf helper and fragment text
+ * form, so shaderscan can rebuild the text a cache made before those switches holds. */
+extern int r1_vtx_exact_force;
+extern int rsx_fp_precision_force;
 /* rsx_ext_state.h rsx_vsx_patch: the clip-plane (1) / point-sprite (2) / back-colour (4) VS variant of a decompiled
  * program, in place. Returns 0, or -1 (anchors missing: the runtime then uses the plain program). */
 int r1_vsx_patch(char* hlsl, uint32_t cap, uint32_t flags);

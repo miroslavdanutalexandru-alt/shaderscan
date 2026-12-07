@@ -108,7 +108,8 @@ does.
   state. It is learned from the recorded `.hlsl` files (`--learn`), the embedded `profiles\r1_profile.inc`, and a
   generic top-K (`--variants`, default 4). The VS gets plain, gf, and the MV forms when `RSX_FSR` > 0.
 - **Environment:** `RSX_RES_SCALE`, `RSX_FSR`, `RSX_FSR_REACTIVE`, `RSX_VS_STRICT`, `RSX_FOG`, `RSX_FLAT_SHADE`,
-  `RSX_TWO_SIDE_LIGHT`, `RSX_BORDER_COLOR`, `RSX_FP_EXTOPS` and `RSX_FP_RFL` are read like the runtime sees them
+  `RSX_TWO_SIDE_LIGHT`, `RSX_BORDER_COLOR`, `RSX_FP_EXTOPS`, `RSX_FP_RFL`, `RSX_FP_PRECISION`, `RSX_VTX_EXACT`,
+  `RSX_GUEST_SAMPLER`, `RSX_GUEST_SAMPLER_ADDR` and `RSX_S0_POINT` are read like the runtime sees them
   (`run.bat` / `settings.bat` `set` lines, then the process environment) and fingerprinted in the stamp, so changing
   the scale makes `--check` ask for a rescan. The stamp also records the motion-shader text revision (`mvtext`) and
   whether vertex shaders were strict (`vsstrict`).

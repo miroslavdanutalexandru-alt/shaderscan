@@ -58,13 +58,14 @@ namespace shaderscan
 		constexpr const char* k_mv_rev = "mvtext 3";
 		// Fragment translator text revision: stamps without it were seeded with the 0.3.0 translator, whose shadow
 		// compare text is not what the port builds since RFOM_SHADOW_TAPS (map-space taps), so --check asks for one
-		// rescan. 2 = map-space shadow taps (rsx_fp_shadow_desc exact / wrap_s / wrap_t).
-		constexpr const char* k_fp_rev = "fptext 2";
+		// rescan. 2 = map-space shadow taps (rsx_fp_shadow_desc exact / wrap_s / wrap_t). 4 = graphics accuracy pass
+		// (RSX_FP_PRECISION fp16 registers, RSX_VTX_EXACT GPU-fetch helpers, RSX_GUEST_SAMPLER_ADDR border units).
+		constexpr const char* k_fp_rev = "fptext 4";
 		// Translator settings that change the generated text (rsx_fp_decompiler.c / vp_get_fp_pso / shc_compile_ex
 		// getenv calls).
 		const char* const k_env_keys[] = { "RSX_RES_SCALE", "RSX_FP_KSLOTS", "RSX_ALPHATEST", "FP_SWAP_RB", "RSX_FP_DEBUG", "RSX_FSR",
 			"RSX_FSR_REACTIVE", "RSX_FP_EXTOPS", "RSX_FP_RFL", "RSX_FOG", "RSX_FLAT_SHADE", "RSX_TWO_SIDE_LIGHT", "RSX_BORDER_COLOR",
-			"RSX_VS_STRICT" };
+			"RSX_VS_STRICT", "RSX_FP_PRECISION", "RSX_VTX_EXACT", "RSX_GUEST_SAMPLER", "RSX_GUEST_SAMPLER_ADDR", "RSX_S0_POINT" };
 
 		// ---- the game's environment: run.bat's / settings.bat's `set "K=V"` lines win over this process's ----------
 
@@ -641,6 +642,37 @@ namespace shaderscan
 			return f;
 		}
 
+		// rsx_d3d12_backend.c fp_set_unnorm with RSX_GUEST_SAMPLER_ADDR (default 1, needs RSX_GUEST_SAMPLER): a unit
+		// sampled through the game's own sampler (all but s0 under RSX_S0_POINT) gets BORDER from the sampler, so the
+		// shader border (rsx_sampb) stays only on mirror-once-border axes (mode 7). A variant learned from a cache made
+		// with ADDR=0 also has it on plain border axes (mode 4); an axis is mode 7 exactly when its mirror-once bit
+		// (bmirror bit 2 U / 3 V) is set. A unit left with no shader border goes back to the rsx_sampm mirror form
+		// the base pass gave it (bmirror then held the full mirror flags). Idempotent on ADDR=1 variants.
+		int env_int(const std::map<std::string, std::string>& env, const char* k, int def)
+		{
+			auto it = env.find(k);
+			return it != env.end() && !it->second.empty() ? std::atoi(it->second.c_str()) : def;
+		}
+		void gsamp_addr_fix(r1_fp_variant& v, bool s0pt)
+		{
+			for (int u = 0; u < 16; u++)
+			{
+				if (u == 0 && s0pt) continue;
+				const bool bu = (v.fpx >> (8 + u)) & 1u, bv = (v.fpx >> (32 + u)) & 1u;
+				if (!bu && !bv) continue;
+				const bool nu = bu && (v.bmirror[u] & 4u), nv = bv && (v.bmirror[u] & 8u);
+				if (!nu) v.fpx &= ~(1ull << (8 + u));
+				if (!nv) v.fpx &= ~(1ull << (32 + u));
+				if (nu || nv) continue;
+				if (v.bmirror[u])
+				{
+					v.mirror[u] = v.bmirror[u];
+					v.mirror_mask |= 1u << u;
+				}
+				v.bmirror[u] = 0;
+			}
+		}
+
 		// --emit-profile runs a dry scan; finish() hands the learned profile to this sink.
 		thread_local std::FILE* g_profile_sink = nullptr;
 		thread_local const char* g_profile_symbol = nullptr;
@@ -779,6 +811,27 @@ namespace shaderscan
 
 				static char buf[R1_HLSL_CAP];
 				std::vector<u8> pad;
+				const bool fp_prec = env_int(env, "RSX_FP_PRECISION", 1) != 0;
+				const bool vtx_exact = env_int(env, "RSX_VTX_EXACT", 1) != 0;
+				const bool addr_fix = env_int(env, "RSX_GUEST_SAMPLER", 1) != 0 && env_int(env, "RSX_GUEST_SAMPLER_ADDR", 1) != 0;
+				const bool s0pt = env_int(env, "RSX_S0_POINT", 0) != 0;
+				// SHADERSCAN_KEYMAP=<file>: "old new" cache key pairs, the text before the accuracy switches (all off)
+				// against the text now, for re-keying pipeline seed lists (tools\shader_seed.py rekey)
+				std::FILE* keymap = nullptr;
+				if (const char* km = std::getenv("SHADERSCAN_KEYMAP"); km && *km) keymap = std::fopen(km, "w");
+				auto map_pair = [&](const char* target, const std::string& a, const std::string& b) {
+					if (!keymap) return;
+					const bool ps = std::strcmp(target, "ps_5_0") == 0;
+					if (ps)
+						std::fprintf(keymap, "%016llX %016llX\n", (unsigned long long)shc_key(target, a), (unsigned long long)shc_key(target, b));
+					else
+						for (int st = 0; st < 2; st++)
+						{
+							const bool sa = st && !strict_text(a).empty(), sb = st && !strict_text(b).empty();
+							std::fprintf(keymap, "%016llX %016llX\n", (unsigned long long)shc_key(target, a, sa),
+								(unsigned long long)shc_key(target, b, sb));
+						}
+				};
 				auto fp_text = [&](const fp_img& f, const r1_fp_variant& v, std::string& out) -> bool {
 					pad.assign(f.p, f.p + f.n);
 					pad.resize(f.n + 4096, 0);
@@ -809,7 +862,14 @@ namespace shaderscan
 								v.exp32 = x;
 								std::string t;
 								if (!fp_text(f, v, t)) continue;
-								if (rec_by_norm.count(shc_key("ps_5_0", t))) exact[f.h].insert(format_variant(v));
+								bool hit = rec_by_norm.count(shc_key("ps_5_0", t)) != 0;
+								if (!hit && fp_prec)
+								{
+									rsx_fp_precision_force = 0; // a cache made before RSX_FP_PRECISION
+									hit = fp_text(f, v, t) && rec_by_norm.count(shc_key("ps_5_0", t)) != 0;
+									rsx_fp_precision_force = -1;
+								}
+								if (hit) exact[f.h].insert(format_variant(v));
 							}
 						}
 					}
@@ -877,11 +937,20 @@ namespace shaderscan
 						}
 						g++;
 					}
-					for (const auto& v : vs)
+					for (r1_fp_variant v : vs)
 					{
+						r1_fp_variant old = v;
+						if (addr_fix) gsamp_addr_fix(v, s0pt);
 						std::string t;
 						if (!fp_text(f, v, t)) continue;
-						fp_variants.insert(std::to_string(f.h) + format_variant(v));
+						if (keymap)
+						{
+							std::string o;
+							rsx_fp_precision_force = 0;
+							if (fp_text(f, old, o)) map_pair("ps_5_0", o, t);
+							rsx_fp_precision_force = -1;
+						}
+						if (!fp_variants.insert(std::to_string(f.h) + format_variant(v)).second) continue;
 						add("ps_5_0", std::move(t));
 					}
 					if ((++n & 15) == 0 || n == fimgs.size()) c.step("translate", n, unsigned(fimgs.size()));
@@ -905,6 +974,32 @@ namespace shaderscan
 				// form (none for point sprites) and their motion-vector forms
 				auto add_vp = [&](std::string&& t, u32 vsx) {
 					size_t gl = 0;
+					if (keymap)
+					{
+						map_pair("vs_5_0", t, t);
+						if (!(vsx & 2u))
+						{
+							r1_vtx_exact_force = 0;
+							char* go = r1_gf_text(t.c_str(), nullptr);
+							r1_vtx_exact_force = -1;
+							char* gn = r1_gf_text(t.c_str(), nullptr);
+							if (go && gn)
+							{
+								map_pair("vs_5_0", go, gn);
+								for (int pr = 0; pr < 2; pr++)
+								{
+									int pd = 0;
+									char* mo = r1_mv_vs_text(go, pr, &pd);
+									char* mn = r1_mv_vs_text(gn, pr, &pd);
+									if (mo && mn) map_pair("vs_5_0", mo, mn);
+									std::free(mo);
+									std::free(mn);
+								}
+							}
+							std::free(go);
+							std::free(gn);
+						}
+					}
 					if (!(vsx & 2u))
 						if (char* g = r1_gf_text(t.c_str(), &gl))
 						{
@@ -931,6 +1026,12 @@ namespace shaderscan
 							bool seen = rec_vs.count(vs_key(t, nullptr)) != 0;
 							if (!seen && !(f & 2u))
 								if (char* g = r1_gf_text(vbuf, nullptr)) { seen = rec_vs.count(vs_key(g, nullptr)) != 0; std::free(g); }
+							if (!seen && !(f & 2u) && vtx_exact)
+							{
+								r1_vtx_exact_force = 0; // recorded before RSX_VTX_EXACT
+								if (char* g = r1_gf_text(vbuf, nullptr)) { seen = rec_vs.count(vs_key(g, nullptr)) != 0; std::free(g); }
+								r1_vtx_exact_force = -1;
+							}
 							if (!seen) continue;
 							vsx_found++;
 							add_vp(std::move(t), f);
@@ -938,6 +1039,7 @@ namespace shaderscan
 						add_vp(std::string(buf), 0);
 					}
 				if (!rec_vsx.empty()) c.log("r1d3d12: %u recorded vertex program variants (clip planes / point sprites / back colours)\n", vsx_found);
+				if (keymap) std::fclose(keymap);
 				if (fsr)
 				{
 					// rsx_fsr.inc mv_init: the motion-vector pixel shader and its reactive-mask form

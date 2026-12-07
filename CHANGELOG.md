@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.0.5 (unreleased)
+
+`r1d3d12` back end (Resistance: Fall of Man): matches the port's graphics accuracy pass (wip/accuracy-gfx), whose
+three new default-on switches change shader text and so cache keys. Without this every shader the scan seeded
+would miss and compile during play.
+
+- `third_party\rfom_translators`: `rsx_fp_decompiler.c` / `.h` from the port's wip/accuracy-gfx sources.
+  `RSX_FP_PRECISION` (default 1): H-register writes go through fp16 and prec 2/3 results are clamped.
+- GPU-fetch vertex shaders: `RSX_VTX_EXACT` (default 1) uses RPCS3's S1 and CMP scaling in the `vp_gf` helpers.
+- `RSX_GUEST_SAMPLER_ADDR` (default 1, with `RSX_GUEST_SAMPLER`): units sampled through the game's own sampler get
+  their border from it, so the shader border stays only on mirror-once-border axes (`RSX_S0_POINT` leaves unit 0
+  as before). Variants learned from older caches are converted.
+- All five switches are read from the game's settings like the other translator switches (`0` = the old text).
+- `--learn` also matches recorded fragment shaders made before `RSX_FP_PRECISION` (and GPU-fetch vertex shaders
+  made before `RSX_VTX_EXACT`), so an existing cache still teaches its states.
+- `SHADERSCAN_KEYMAP=<file>`: writes "old new" cache key pairs (the same program and state built with the three
+  switches off and as set now) for re-keying the port's shared shader list (`tools\shader_seed.py rekey`).
+- Fragment text revision `fptext 4`: `--check` asks for one rescan of caches seeded by earlier versions.
+
 ## v1.0.3 (2026-12-06)
 
 `r1d3d12` back end (Resistance: Fall of Man): matches the fragment shader text of the port's test/all-fixes builds
