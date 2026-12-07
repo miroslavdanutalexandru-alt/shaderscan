@@ -17,6 +17,8 @@ would miss and compile during play.
   made before `RSX_VTX_EXACT`), so an existing cache still teaches its states.
 - `SHADERSCAN_KEYMAP=<file>`: writes "old new" cache key pairs (the same program and state built with the three
   switches off and as set now) for re-keying the port's shared shader list (`tools\shader_seed.py rekey`).
+  Fragment pairs are also written for every other `RSX_RES_SCALE` found in the `--learn` cache, so list entries
+  recorded at another resolution scale are re-keyed too.
 - Fragment text revision `fptext 4`: `--check` asks for one rescan of caches seeded by earlier versions.
 
 ## v1.0.3 (2026-12-06)

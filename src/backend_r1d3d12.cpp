@@ -819,11 +819,25 @@ namespace shaderscan
 				// against the text now, for re-keying pipeline seed lists (tools\shader_seed.py rekey)
 				std::FILE* keymap = nullptr;
 				if (const char* km = std::getenv("SHADERSCAN_KEYMAP"); km && *km) keymap = std::fopen(km, "w");
+				// seed lists also hold fragment keys recorded at another RSX_RES_SCALE: map those through the same
+				// rescale_text the learn step uses, one pair per scale found in the recorded cache
+				std::set<std::string> other_scales;
+				if (keymap)
+					for (const auto& r : rec_ps)
+						if (const double ri = recorded_res_inv(r.text); ri != 0.0 && g9(ri) != g9(res_inv)) other_scales.insert(g9(ri));
 				auto map_pair = [&](const char* target, const std::string& a, const std::string& b) {
 					if (!keymap) return;
 					const bool ps = std::strcmp(target, "ps_5_0") == 0;
 					if (ps)
+					{
 						std::fprintf(keymap, "%016llX %016llX\n", (unsigned long long)shc_key(target, a), (unsigned long long)shc_key(target, b));
+						for (const auto& s : other_scales)
+						{
+							const double inv = std::atof(s.c_str());
+							std::fprintf(keymap, "%016llX %016llX\n", (unsigned long long)shc_key(target, rescale_text(a, inv)),
+								(unsigned long long)shc_key(target, rescale_text(b, inv)));
+						}
+					}
 					else
 						for (int st = 0; st < 2; st++)
 						{
