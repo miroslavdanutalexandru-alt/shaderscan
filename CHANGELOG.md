@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.0.11 (unreleased)
+
+- `rpcs3`: the stamp's `edc` line is written only when the shared list has depth-EQUAL programs without format
+  conversion (R3), so caches of games without them (R2) are not rescanned after the 1.0.10 update. Output unchanged.
+
 ## v1.0.10 (unreleased)
 
 - `rpcs3` (R2/R3): a depth-EQUAL polygon draw gets `EMULATE_DEPTH_COMPARE` (0x08000000, with "Emulate Special Depth

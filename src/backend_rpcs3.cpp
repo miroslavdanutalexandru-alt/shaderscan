@@ -344,7 +344,7 @@ namespace shaderscan
 		// show drawn with EMULATE_DEPTH_COMPARE and no TEXTURE_FORMAT_CONVERT also get that sibling.
 		bool record_edc_plain(const pipeline_record& r)
 		{
-			return (r.fp_ctrl & (0x08000000u | 0x04000000u)) == 0x08000000u;
+			return (r.fp_ctrl & (ctrl_emulate_depth_compare | ctrl_texture_format_convert)) == ctrl_emulate_depth_compare;
 		}
 
 		// "PORTPSD1", u32 record size, u32 count, char subdir[32], count x { char name[80]; u8 data[record size]; }
@@ -382,10 +382,12 @@ namespace shaderscan
 			return b;
 		}
 
-		// in the stamp: --check rescans when the shared list's EQUAL-pass-without-format-convert programs change
+		// in the stamp: --check rescans when the shared list's EQUAL-pass-without-format-convert programs change; no line
+		// when it has none (R2), so those caches are not rescanned for nothing
 		std::string edc_line(const fs::path& root)
 		{
 			const std::set<u64> s = seed_programs(root, record_edc_plain);
+			if (s.empty()) return {};
 			u64 h = 1469598103934665603ull;
 			for (u64 x : s) { h ^= x; h *= 1099511628211ull; }
 			char b[64];
@@ -716,7 +718,9 @@ namespace shaderscan
 					{
 						std::ofstream stamp(st_tmp, std::ios::trunc);
 						stamp << "shaderscan " << SHADERSCAN_VERSION << "\nfp " << res.fp_programs << "\nvp " << res.vp_programs << "\nvariants " << res.fp_variants
-							  << "\nentries " << res.entries_total << "\n" << k_ctrl_rev << "\n" << keys.line() << "\n" << a2c_line(keys, keys_root) << "\n" << edc_line(keys_root) << "\nroot " << u8str(keys_root) << "\n";
+							  << "\nentries " << res.entries_total << "\n" << k_ctrl_rev << "\n" << keys.line() << "\n" << a2c_line(keys, keys_root) << "\n";
+						if (const std::string e = edc_line(keys_root); !e.empty()) stamp << e << "\n";
+						stamp << "root " << u8str(keys_root) << "\n";
 					}
 					fs::rename(st_tmp, out / stamp_name, ec);
 					if (ec) return c.fail("cannot write %s", u8str(out / stamp_name).c_str());
