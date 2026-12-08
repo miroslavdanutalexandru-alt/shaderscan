@@ -80,6 +80,15 @@ game files ──► front end (per engine) ──► program_set (dedupe by RPC
    change of the default output from v1.0.7 on (the ports enable an upscaler by default, which forces MSAA off).
    The stamp records these settings (and `R2_HIGHP_Z` / `Force High Precision Z buffer`) plus the port root they came
    from, so `--check` rescans when one changes, also for an `--out` outside the port.
+   **Alpha to coverage** (`rpcs3`, MSAA off, v1.0.8): with no multisampled surface RPCS3 emulates the game's
+   alpha to coverage in the shader (`ALPHA_TO_COVERAGE`, 0x01000000, in the fragment key). Programs the game draws
+   with A2C are taken from pipeline records: the port's shared list (`tools\pipeline_seed.bin` or
+   `PORT_SHADER_SEED_FILE`, which a new player has) and recorded play (not with `--learn -`). A record counts when
+   its fragment control has the bit or its pipeline state has host A2C on. Each of those programs gets every chosen
+   variant with and without the bit; the variant with the bit carries the program's centroid mask (v1.0.9): RPCS3 keys
+   centroid on the guest surface's AA mode, which is multisampled for every A2C draw even when the host renders
+   single-sample. No other program changes. The stamp carries the shared list's A2C
+   programs, so `--check` rescans when they change.
 5. **Write** (`rpcs3`). It writes `raw\<hash>.fp` (exact guest ucode), `raw\<hash>.vp` (RSXVertexProgram data) and
    a 672-byte `pipeline_data` record per entry. The file name is built from the same four hashes RPCS3 uses (ucode
    hashes, `hash_struct(vk::pipeline_props)`, `hash_array(state params)`). Modification times are placed after every

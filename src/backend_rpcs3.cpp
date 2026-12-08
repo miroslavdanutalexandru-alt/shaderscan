@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -307,6 +308,71 @@ namespace shaderscan
 
 		port_keys read_port_keys(const fs::path& out, const char* game_dir = nullptr) { return read_port_keys_at(port_keys_root(out, game_dir)); }
 
+		// ---- alpha to coverage --------------------------------------------------------------------------------------
+		// RSXGraphEngine.cpp: a draw with the guest's alpha-to-coverage on and a single-sample surface (always, with MSAA
+		// off) gets RSX_SHADER_CONTROL_ALPHA_TO_COVERAGE, which the shader emulates; on a multisampled surface the host
+		// does it (pipeline_props ms.alphaToCoverageEnable) and the fragment key has no such bit. Which programs the game
+		// draws with A2C is known from pipeline records only: recorded play and the port's shared list
+		// (tools\pipeline_seed.bin, port_r2seed.h), which a new player has too.
+		constexpr u32 ctrl_alpha_to_coverage = 0x01000000u;
+		constexpr size_t props_a2c_offset = 424; // vk::pipeline_props: ms (VkPipelineMultisampleStateCreateInfo, +384) .alphaToCoverageEnable
+
+		bool record_uses_a2c(const pipeline_record& r)
+		{
+			u32 host = 0;
+			std::memcpy(&host, r.props + props_a2c_offset, sizeof(host));
+			return (r.fp_ctrl & ctrl_alpha_to_coverage) || host;
+		}
+
+		// PORT_SHADER_SEED_FILE (settings.bat / run.bat, then the environment) or <port>\tools\pipeline_seed.bin
+		fs::path seed_file(const fs::path& root)
+		{
+			std::map<std::string, std::string> bat;
+			read_bat_vars(root / "run.bat", bat);
+			read_bat_vars(root / "settings.bat", bat);
+			std::string v;
+			if (auto it = bat.find("PORT_SHADER_SEED_FILE"); it != bat.end()) v = it->second;
+			else if (const char* e = std::getenv("PORT_SHADER_SEED_FILE")) v = e;
+			if (v.empty()) return root / "tools" / "pipeline_seed.bin";
+			const fs::path p = to_path(v.c_str());
+			return p.is_absolute() ? p : root / p;
+		}
+
+		// "PORTPSD1", u32 record size, u32 count, char subdir[32], count x { char name[80]; u8 data[record size]; }
+		std::set<u64> seed_a2c_programs(const fs::path& root)
+		{
+			std::set<u64> out;
+			std::ifstream f(seed_file(root), std::ios::binary);
+			if (!f) return out;
+			const std::string b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+			constexpr size_t header = 8 + 4 + 4 + 32, name_len = 80;
+			if (b.size() < header || b.compare(0, 8, "PORTPSD1") != 0) return out;
+			u32 size = 0, count = 0;
+			std::memcpy(&size, b.data() + 8, 4);
+			std::memcpy(&count, b.data() + 12, 4);
+			if (size != sizeof(pipeline_record)) return out;
+			size_t pos = header;
+			for (u32 i = 0; i < count && pos + name_len + size <= b.size(); i++, pos += name_len + size)
+			{
+				pipeline_record r;
+				std::memcpy(&r, b.data() + pos + name_len, size);
+				if (record_uses_a2c(r)) out.insert(r.fragment_program_hash);
+			}
+			return out;
+		}
+
+		// in the stamp: --check rescans when the shared list's A2C programs change (only used with MSAA off); v2 = 1.0.9 centroid variants
+		std::string a2c_line(const port_keys& k, const fs::path& root)
+		{
+			if (k.msaa) return "a2c -";
+			const std::set<u64> s = seed_a2c_programs(root);
+			u64 h = 1469598103934665603ull;
+			for (u64 x : s) { h ^= x; h *= 1099511628211ull; }
+			char b[64];
+			std::snprintf(b, sizeof(b), "a2c v2 %zu %016llX", s.size(), static_cast<unsigned long long>(h));
+			return b;
+		}
+
 		class rpcs3_backend final : public backend
 		{
 			std::string version;
@@ -317,6 +383,8 @@ namespace shaderscan
 			profile prof;
 			port_keys keys;
 			fs::path keys_root;
+			std::set<u64> a2c_programs; // drawn with alpha to coverage (recorded play, shared list); empty with MSAA on
+			size_t a2c_from_seed = 0;
 
 		public:
 			const char* name() const override { return "rpcs3"; }
@@ -385,6 +453,14 @@ namespace shaderscan
 						dropped += n - list->size();
 					}
 					c.log("MSAA off (upscaler, R2_MSAA or rpcs3_config.yml): %zu multisampled templates skipped\n", dropped);
+
+					a2c_programs = seed_a2c_programs(keys_root);
+					a2c_from_seed = a2c_programs.size();
+					for (const cache_contents* cc : { static_cast<const cache_contents*>(&recorded), learn })
+						for (const auto& r : cc->records)
+							if (!no_learn && record_uses_a2c(r)) a2c_programs.insert(r.fragment_program_hash);
+					c.log("alpha to coverage: %zu fragment programs drawn with A2C (%zu from the shared list), emulated-A2C variants added\n",
+						a2c_programs.size(), a2c_from_seed);
 				}
 				c.log("profile: %s%s, %zu textured / %zu untextured templates, %zu pipeline states\n", prof_name.c_str(),
 					(!no_learn && learn->records.size() >= 100) ? " + learned" : "", prof.textured.size(), prof.untextured.size(), prof.props.size());
@@ -453,6 +529,7 @@ namespace shaderscan
 				{
 					const fragment_program& fp = progs.fps[fi];
 					const bool textured = fp.textures != 0;
+					const bool a2c = a2c_programs.count(fp.hash) != 0;
 					const std::vector<u32> tds = textured ? td_combos(fp.textures, prof, TD) : std::vector<u32>{ 0 };
 					size_t vi;
 					if (auto it = fp_vp.find(fp.hash); it != fp_vp.end() && progs.vp_index.count(best(it->second))) vi = progs.vp_index[best(it->second)];
@@ -472,11 +549,23 @@ namespace shaderscan
 							st.mrt = t.mrt;
 							for (int pj = 0; pj < N && pj < int(t.props.size()); pj++)
 								for (size_t ci = 0; ci < tds.size(); ci++)
-								{
-									st.td = tds[ci];
-									if (std::find(fp_states[fi].begin(), fp_states[fi].end(), st) == fp_states[fi].end()) fp_states[fi].push_back(st);
-									entries.push_back({ int((ti * N + pj) * int(tds.size()) + int(ci)), fi, fi, vi, progs.vps[vi].output_mask, st, t.props[size_t(pj)] });
-								}
+									for (int ai = 0; ai < (a2c ? 2 : 1); ai++)
+									{
+										// ai 1: the same pass with the shader-emulated alpha to coverage of a single-sample surface. The
+										// guest enables A2C only on its multisampled surfaces and RPCS3 keys centroid on the guest surface's
+										// AA mode (RSXGraphEngine.cpp), so an A2C draw always carries the program's centroid mask, also
+										// when the host renders with one sample.
+										fp_state sv = st;
+										sv.td = tds[ci];
+										if (ai)
+										{
+											sv.ctrl |= ctrl_alpha_to_coverage;
+											sv.lighting = u16(hs.centroid_mask << 1);
+											if (sv.ctrl == st.ctrl && sv.lighting == st.lighting) continue;
+										}
+										if (std::find(fp_states[fi].begin(), fp_states[fi].end(), sv) == fp_states[fi].end()) fp_states[fi].push_back(sv);
+										entries.push_back({ int((ti * N + pj) * int(tds.size()) + int(ci)), fi, fi, vi, progs.vps[vi].output_mask, sv, t.props[size_t(pj)] });
+									}
 						}
 					}
 				}
@@ -593,7 +682,7 @@ namespace shaderscan
 					{
 						std::ofstream stamp(st_tmp, std::ios::trunc);
 						stamp << "shaderscan " << SHADERSCAN_VERSION << "\nfp " << res.fp_programs << "\nvp " << res.vp_programs << "\nvariants " << res.fp_variants
-							  << "\nentries " << res.entries_total << "\n" << k_ctrl_rev << "\n" << keys.line() << "\nroot " << u8str(keys_root) << "\n";
+							  << "\nentries " << res.entries_total << "\n" << k_ctrl_rev << "\n" << keys.line() << "\n" << a2c_line(keys, keys_root) << "\nroot " << u8str(keys_root) << "\n";
 					}
 					fs::rename(st_tmp, out / stamp_name, ec);
 					if (ec) return c.fail("cannot write %s", u8str(out / stamp_name).c_str());
@@ -629,18 +718,21 @@ namespace shaderscan
 				int ver = 0;
 				if (!(f >> tool >> ver) || ver != SHADERSCAN_VERSION) return 1;
 				bool rev = false;
-				std::string stamped_keys, root_line;
+				std::string stamped_keys, stamped_a2c, root_line;
 				while (std::getline(f, l))
 				{
 					if (l == "nothing-found") return 0;
 					if (l == k_ctrl_rev) rev = true;
 					if (l.rfind("keys ", 0) == 0) stamped_keys = l;
+					if (l.rfind("a2c ", 0) == 0) stamped_a2c = l;
 					if (l.rfind("root ", 0) == 0) root_line = l.substr(5);
 				}
 				// --check only knows --out: read the settings of the root the run used (--game for an --out elsewhere)
 				std::error_code ec;
 				const bool have_root = !root_line.empty() && fs::is_directory(to_path(root_line.c_str()), ec);
-				const bool same_keys = stamped_keys == (have_root ? read_port_keys_at(to_path(root_line.c_str())) : read_port_keys(out)).line();
+				const fs::path root = have_root ? to_path(root_line.c_str()) : port_keys_root(out, nullptr);
+				const port_keys now = read_port_keys_at(root);
+				const bool same_keys = stamped_keys == now.line() && stamped_a2c == a2c_line(now, root);
 				// a changed anti-aliasing / depth setting changes the keys the game asks for: rescan
 				return rev && same_keys ? 0 : 1;
 			}
