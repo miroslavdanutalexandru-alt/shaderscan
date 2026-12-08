@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.8 (unreleased)
+
+- `rpcs3` (R2/R3), MSAA off: fragment programs the game draws with alpha to coverage also get their variants with
+  `RSX_SHADER_CONTROL_ALPHA_TO_COVERAGE` (0x01000000), the shader-emulated A2C RPCS3 uses on single-sample surfaces.
+  Which programs: any whose pipeline record (the port's `tools\pipeline_seed.bin` / `PORT_SHADER_SEED_FILE`, and
+  recorded play unless `--learn -`) has that bit or host A2C on; no hashes are built in. Output for every other
+  program, and with MSAA on, is unchanged. The stamp gets an `a2c` line (count and hash of the shared list's A2C
+  programs; `a2c -` with MSAA on), so `--check` asks for one rescan and again whenever the list's A2C set changes.
+  R3 tie pre-pass (NATIVE_RE 11b.9): the four A2C programs' 18 recorded single-sample pipelines are now generated.
 ## v1.0.7 (unreleased)
 
 - `rpcs3` (R2/R3): per pass class (the fragment program's control bits `0xCE`: alpha kill, depth export, 32-bit
