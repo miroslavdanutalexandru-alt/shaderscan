@@ -62,6 +62,8 @@ typedef struct shaderscan_opts
 	const char* discovery;
 	/* rpcs3: extra state templates per fragment program from its pass class (0 = default, < 0 = none) */
 	int class_variants;
+	/* --prune-invalid: run even while a game exe under the port root is running */
+	int force;
 } shaderscan_opts;
 
 /* One pipeline state in the selected back end's own record format (rpcs3: the 672-byte pipeline_storage record;

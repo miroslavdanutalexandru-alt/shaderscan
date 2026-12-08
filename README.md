@@ -76,7 +76,10 @@ game files ──► front end (per engine) ──► program_set (dedupe by RPC
    global top `--variants` (and siblings), each program also gets up to `--class-variants` templates its class was
    drawn with that the global picks missed, so wider guesses go only where the pass type was seen.
    When the port's settings turn MSAA off (an upscaler, `RSX_FSR` > 0, `R2_MSAA=0`, or `MSAA: Disabled` in
-   `rpcs3_config.yml`), multisampled templates are skipped: the game would never ask for them.
+   `rpcs3_config.yml`), multisampled templates are skipped: the game would never ask for them. This is a deliberate
+   change of the default output from v1.0.7 on (the ports enable an upscaler by default, which forces MSAA off).
+   The stamp records these settings (and `R2_HIGHP_Z` / `Force High Precision Z buffer`) plus the port root they came
+   from, so `--check` rescans when one changes, also for an `--out` outside the port.
 5. **Write** (`rpcs3`). It writes `raw\<hash>.fp` (exact guest ucode), `raw\<hash>.vp` (RSXVertexProgram data) and
    a 672-byte `pipeline_data` record per entry. The file name is built from the same four hashes RPCS3 uses (ucode
    hashes, `hash_struct(vk::pipeline_props)`, `hash_array(state params)`). Modification times are placed after every
@@ -150,6 +153,7 @@ shaderscan --game <port or USRDIR dir> --out <shader cache dir> [options]
   --check              exit 0 if the cache is already seeded by this version, 1 otherwise
   --verify <dir>       load a cache like the renderer does and re-derive every key; exit 0 when consistent
   --prune-invalid <dir>  move entries that fail --verify's checks (torn/truncated) to <dir>_quarantine
+  --force              --prune-invalid: run even while the port's game exe is running
   --emit-profile <f> <symbol>   write the back end's profile learned from --learn as a C include
   -q                   quiet
   --version            print the release, the cache stamp version and the built-in back ends
@@ -234,8 +238,11 @@ a check of shaderscan's hashing. Run on generated output, it shows RPCS3 will ac
 
 `--prune-invalid <dir>` moves every entry that fails these checks (a short or torn record, a missing or torn raw
 program; `r1d3d12`: an empty file, a `.dxbc` whose container header or size is wrong, an `.hlsl` whose key does not
-re-derive) to `<dir>_quarantine\` with the same relative path. Nothing is deleted. Run it after a crash or a full
-disk tore the cache; run `--verify` afterwards to confirm.
+re-derive) to `<dir>_quarantine\` with the same relative path. Nothing is deleted; an earlier quarantined copy is
+kept (the new one gets a `.1`, `.2`, ... suffix). The game writes entries in place, so files changed in the last 30 s,
+or whose size or time changes just before the move, are skipped, and it refuses to run while a game exe under the port
+root (`--game`, else the nearest parent with `run.bat` / `settings.bat` / `Launcher.exe`) is running unless `--force`.
+Run it after a crash or a full disk tore the cache; run `--verify` afterwards to confirm.
 
 ## Results
 

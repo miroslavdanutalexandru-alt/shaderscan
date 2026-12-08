@@ -7,6 +7,13 @@
 #include "rpcs3_cache.h"
 
 #include <algorithm>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <tlhelp32.h>
+#endif
 #include <chrono>
 #include <cstdarg>
 #include <cstring>
@@ -323,6 +330,65 @@ extern "C" int shaderscan_verify(const shaderscan_opts* opts, const char* dir)
 	return be->verify(*opts, to_path(dir), stdout);
 }
 
+namespace
+{
+	std::wstring lower(std::wstring s)
+	{
+		for (auto& ch : s) if (ch < 128) ch = wchar_t(std::tolower(int(ch)));
+		return s;
+	}
+
+	// The port root a cache dir belongs to: --game, else the nearest parent with run.bat / settings.bat / Launcher.exe.
+	fs::path prune_port_root(const shaderscan_opts& o, const fs::path& dir)
+	{
+		std::error_code ec;
+		if (o.game_dir && *o.game_dir) return fs::absolute(to_path(o.game_dir), ec);
+		fs::path p = fs::absolute(dir, ec);
+		for (int i = 0; i < 6 && p.has_relative_path(); i++, p = p.parent_path())
+			if (fs::exists(p / "run.bat", ec) || fs::exists(p / "settings.bat", ec) || fs::exists(p / "Launcher.exe", ec)) return p;
+		return {};
+	}
+
+	// A running process whose image lies under the port root (the game writes its caches in place), other than the
+	// launcher / installer / tools. Returns its path, or empty.
+	std::string running_game_exe(const fs::path& root)
+	{
+#ifdef _WIN32
+		if (root.empty()) return {};
+		std::wstring pre = lower(root.lexically_normal().wstring());
+		while (!pre.empty() && (pre.back() == L'\\' || pre.back() == L'/')) pre.pop_back();
+		pre += L'\\';
+		const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+		if (snap == INVALID_HANDLE_VALUE) return {};
+		std::string found;
+		PROCESSENTRY32W pe{};
+		pe.dwSize = sizeof(pe);
+		for (BOOL ok = Process32FirstW(snap, &pe); ok && found.empty(); ok = Process32NextW(snap, &pe))
+		{
+			if (pe.th32ProcessID == GetCurrentProcessId()) continue;
+			const HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+			if (!h) continue;
+			wchar_t buf[MAX_PATH * 4];
+			DWORD n = DWORD(std::size(buf));
+			if (QueryFullProcessImageNameW(h, 0, buf, &n))
+			{
+				const std::wstring img = lower(std::wstring(buf, n));
+				const std::wstring name = fs::path(img).filename().wstring();
+				if (img.rfind(pre, 0) == 0 && name != L"launcher.exe" && name != L"setup.exe" && name != L"hduipack.exe" && name != L"shaderscan.exe")
+					found = u8str(fs::path(std::wstring(buf, n)));
+			}
+			CloseHandle(h);
+		}
+		CloseHandle(snap);
+		return found;
+#else
+		(void)root;
+		return {};
+#endif
+	}
+
+}
+
 extern "C" int shaderscan_prune_invalid(const shaderscan_opts* opts, const char* dir)
 {
 	if (!opts || !dir) return SHADERSCAN_FAILED;
@@ -334,6 +400,15 @@ extern "C" int shaderscan_prune_invalid(const shaderscan_opts* opts, const char*
 		return SHADERSCAN_FAILED;
 	}
 	const fs::path root = to_path(dir);
+	if (!opts->force)
+	{
+		const std::string exe = running_game_exe(prune_port_root(*opts, root));
+		if (!exe.empty())
+		{
+			std::fprintf(stderr, "shaderscan: %s is running and may still be writing this cache; close it or pass --force\n", exe.c_str());
+			return SHADERSCAN_FAILED;
+		}
+	}
 	std::vector<fs::path> bad;
 	if (be->invalid_files(*opts, root, bad) < 0)
 	{
@@ -345,14 +420,35 @@ extern "C" int shaderscan_prune_invalid(const shaderscan_opts* opts, const char*
 	fs::path q = root;
 	if (!q.has_filename()) q = q.parent_path();
 	q = q.parent_path() / (q.filename().native() + fs::path("_quarantine").native());
-	unsigned moved = 0, failed = 0;
+	// the game writes entries in place: a file changed in the last 30 s may be one it is still writing
+	const auto min_age = std::chrono::seconds(30);
+	unsigned moved = 0, failed = 0, recent = 0;
 	for (const auto& p : bad)
 	{
 		std::error_code ec;
-		const fs::path dst = q / p.lexically_relative(root);
+		const auto size0 = fs::file_size(p, ec);
+		const auto time0 = fs::last_write_time(p, ec);
+		if (ec) continue;
+		if (fs::file_time_type::clock::now() - time0 < min_age)
+		{
+			recent++;
+			if (opts->verbose) std::printf("  skipped (changed < 30 s ago) %s\n", u8str(p.lexically_relative(root)).c_str());
+			continue;
+		}
+		fs::path dst = q / p.lexically_relative(root);
 		fs::create_directories(dst.parent_path(), ec);
 		ec.clear();
-		if (fs::exists(dst, ec)) fs::remove(dst, ec);
+		// never replace an earlier quarantined copy
+		for (unsigned i = 1; fs::exists(dst, ec); i++) dst = q / p.lexically_relative(root).concat("." + std::to_string(i));
+		// re-check right before the move: a size or time change means a writer is active
+		const auto size1 = fs::file_size(p, ec);
+		const auto time1 = fs::last_write_time(p, ec);
+		if (ec || size1 != size0 || time1 != time0)
+		{
+			recent++;
+			if (opts->verbose) std::printf("  skipped (changing) %s\n", u8str(p.lexically_relative(root)).c_str());
+			continue;
+		}
 		fs::rename(p, dst, ec);
 		if (ec)
 		{
@@ -363,7 +459,7 @@ extern "C" int shaderscan_prune_invalid(const shaderscan_opts* opts, const char*
 		moved++;
 		if (opts->verbose) std::printf("  quarantined %s\n", u8str(p.lexically_relative(root)).c_str());
 	}
-	std::printf("prune-invalid %s: %u invalid, %u moved to %s%s\n", u8str(root).c_str(), unsigned(bad.size()), moved, u8str(q).c_str(),
-		failed ? " (some could not be moved)" : "");
+	std::printf("prune-invalid %s: %u invalid, %u moved to %s, %u skipped as recently written%s\n", u8str(root).c_str(), unsigned(bad.size()), moved,
+		u8str(q).c_str(), recent, failed ? " (some could not be moved)" : "");
 	return failed ? SHADERSCAN_FAILED : 0;
 }

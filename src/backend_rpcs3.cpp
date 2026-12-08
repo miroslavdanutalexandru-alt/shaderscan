@@ -222,8 +222,8 @@ namespace shaderscan
 		struct port_keys
 		{
 			bool msaa = true;
-			std::string highp_z;
-			std::string line() const { return std::string("keys msaa=") + (msaa ? "1" : "0") + " highp_z=" + highp_z; }
+			bool highp_z = false;
+			std::string line() const { return std::string("keys msaa=") + (msaa ? "1" : "0") + " highp_z=" + (highp_z ? "1" : "0"); }
 		};
 
 		void read_bat_vars(const fs::path& p, std::map<std::string, std::string>& env)
@@ -248,15 +248,32 @@ namespace shaderscan
 			}
 		}
 
+		// port_native_parse_bool (the bridge's penv_bool): 1/on/true/yes, 0/off/false/no, any case; else -1
+		int parse_bool(std::string v)
+		{
+			v = lower(v);
+			v.erase(0, v.find_first_not_of(" \t"));
+			v.erase(v.find_last_not_of(" \t") + 1);
+			if (v == "1" || v == "on" || v == "true" || v == "yes") return 1;
+			if (v == "0" || v == "off" || v == "false" || v == "no") return 0;
+			return -1;
+		}
+
 		// The port root: out = <port>\shadercache\rpcs3\shaders_cache, else --game (an --out elsewhere, e.g. a test
-		// scan). settings.bat / run.bat win over this process's environment.
-		port_keys read_port_keys(const fs::path& out, const char* game_dir = nullptr)
+		// scan). Written to the stamp so --check (which only knows --out) reads the same settings.
+		fs::path port_keys_root(const fs::path& out, const char* game_dir)
 		{
 			std::error_code ec;
 			fs::path root = fs::absolute(out, ec).parent_path().parent_path().parent_path();
 			auto has_settings = [&](const fs::path& r)
 			{ return fs::exists(r / "settings.bat", ec) || fs::exists(r / "run.bat", ec) || fs::exists(r / "rpcs3_config.yml", ec); };
-			if (!has_settings(root) && game_dir && *game_dir && has_settings(to_path(game_dir))) root = to_path(game_dir);
+			if (!has_settings(root) && game_dir && *game_dir && has_settings(to_path(game_dir))) root = fs::absolute(to_path(game_dir), ec);
+			return root;
+		}
+
+		// settings.bat / run.bat win over this process's environment, which wins over rpcs3_config.yml.
+		port_keys read_port_keys_at(const fs::path& root)
+		{
 			std::map<std::string, std::string> bat;
 			read_bat_vars(root / "run.bat", bat);
 			read_bat_vars(root / "settings.bat", bat);
@@ -268,20 +285,27 @@ namespace shaderscan
 			};
 			port_keys k;
 			const std::string fsr = get("RSX_FSR"), msaa = lower(get("R2_MSAA"));
-			if (std::atoi(fsr.c_str()) > 0) k.msaa = false;
-			else if (!msaa.empty()) k.msaa = !(msaa == "0" || msaa == "off" || msaa == "none");
-			else
+			const int hz = parse_bool(get("R2_HIGHP_Z"));
+			bool cfg_msaa = true, cfg_hz = false;
 			{
 				std::ifstream y(root / "rpcs3_config.yml");
 				for (std::string l; std::getline(y, l);)
 				{
 					const size_t i = l.find_first_not_of(" \t");
-					if (i != std::string::npos && l.compare(i, 5, "MSAA:") == 0 && lower(l).find("disabled") != std::string::npos) k.msaa = false;
+					if (i == std::string::npos) continue;
+					if (l.compare(i, 5, "MSAA:") == 0 && lower(l).find("disabled") != std::string::npos) cfg_msaa = false;
+					static const char hzk[] = "Force High Precision Z buffer:";
+					if (l.compare(i, sizeof(hzk) - 1, hzk) == 0) cfg_hz = parse_bool(l.substr(i + sizeof(hzk) - 1)) == 1;
 				}
 			}
-			k.highp_z = get("R2_HIGHP_Z");
+			if (std::atoi(fsr.c_str()) > 0) k.msaa = false;
+			else if (!msaa.empty()) k.msaa = !(msaa == "0" || msaa == "off" || msaa == "none");
+			else k.msaa = cfg_msaa;
+			k.highp_z = hz >= 0 ? hz != 0 : cfg_hz;
 			return k;
 		}
+
+		port_keys read_port_keys(const fs::path& out, const char* game_dir = nullptr) { return read_port_keys_at(port_keys_root(out, game_dir)); }
 
 		class rpcs3_backend final : public backend
 		{
@@ -292,6 +316,7 @@ namespace shaderscan
 			bool no_learn = false;
 			profile prof;
 			port_keys keys;
+			fs::path keys_root;
 
 		public:
 			const char* name() const override { return "rpcs3"; }
@@ -347,7 +372,8 @@ namespace shaderscan
 				prof = base;
 				if (!no_learn && learn->records.size() >= 100) prof = merge_profiles(learn_profile(*learn), base);
 				if (prof.empty() || prof.props.empty()) return c.fail("no state profile: build with profiles\\*.inc or pass --learn <cache>");
-				keys = read_port_keys(out, o.game_dir);
+				keys_root = port_keys_root(out, o.game_dir);
+				keys = read_port_keys_at(keys_root);
 				if (!keys.msaa)
 				{
 					// no multisampled surface in this setup: those templates' entries would never be asked for
@@ -567,7 +593,7 @@ namespace shaderscan
 					{
 						std::ofstream stamp(st_tmp, std::ios::trunc);
 						stamp << "shaderscan " << SHADERSCAN_VERSION << "\nfp " << res.fp_programs << "\nvp " << res.vp_programs << "\nvariants " << res.fp_variants
-							  << "\nentries " << res.entries_total << "\n" << k_ctrl_rev << "\n" << keys.line() << "\n";
+							  << "\nentries " << res.entries_total << "\n" << k_ctrl_rev << "\n" << keys.line() << "\nroot " << u8str(keys_root) << "\n";
 					}
 					fs::rename(st_tmp, out / stamp_name, ec);
 					if (ec) return c.fail("cannot write %s", u8str(out / stamp_name).c_str());
@@ -602,14 +628,19 @@ namespace shaderscan
 				std::string tool, l;
 				int ver = 0;
 				if (!(f >> tool >> ver) || ver != SHADERSCAN_VERSION) return 1;
-				bool rev = false, same_keys = false;
-				const std::string kl = read_port_keys(out).line();
+				bool rev = false;
+				std::string stamped_keys, root_line;
 				while (std::getline(f, l))
 				{
 					if (l == "nothing-found") return 0;
 					if (l == k_ctrl_rev) rev = true;
-					if (l == kl) same_keys = true;
+					if (l.rfind("keys ", 0) == 0) stamped_keys = l;
+					if (l.rfind("root ", 0) == 0) root_line = l.substr(5);
 				}
+				// --check only knows --out: read the settings of the root the run used (--game for an --out elsewhere)
+				std::error_code ec;
+				const bool have_root = !root_line.empty() && fs::is_directory(to_path(root_line.c_str()), ec);
+				const bool same_keys = stamped_keys == (have_root ? read_port_keys_at(to_path(root_line.c_str())) : read_port_keys(out)).line();
 				// a changed anti-aliasing / depth setting changes the keys the game asks for: rescan
 				return rev && same_keys ? 0 : 1;
 			}

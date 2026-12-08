@@ -49,7 +49,8 @@ static void usage()
 		"  --check              exit 0 if the cache is already seeded by this version, 1 otherwise\n"
 		"  --verify <dir>       load a cache like the renderer does and re-derive every key; exit 0 when consistent\n"
 		"  --prune-invalid <dir>  move entries the renderer would reject or that are torn (truncated) to\n"
-		"                       <dir>_quarantine (same relative paths); -q lists only the totals\n"
+		"                       <dir>_quarantine (same relative paths); -q lists only the totals. Skips files\n"
+		"                       changed in the last 30 s; refuses while the port's game exe runs unless --force\n"
 		"  --emit-profile <f> <symbol>   write the back end's profile learned from --learn as a C include\n"
 		"  -q                   quiet\n"
 		"  --version            print the release, the cache stamp version and the built-in back ends\n"
@@ -130,6 +131,7 @@ namespace
 			else if (a == "--progress") g_machine = true;
 			else if (a == "--verify") verify_dir = next();
 			else if (a == "--prune-invalid") prune_dir = next();
+			else if (a == "--force") o.force = 1;
 			else if (a == "-q") o.verbose = 0;
 			else if (a == "--emit-profile") { emit_file = next(); emit_symbol = next(); }
 			else if (a == "-h" || a == "--help") { usage(); return 0; }
