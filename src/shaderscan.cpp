@@ -370,8 +370,12 @@ namespace
 	{
 		std::error_code ec;
 		fs::path p = fs::absolute(start, ec);
-		for (int i = 0; i < 8 && p.has_relative_path(); i++, p = p.parent_path())
+		for (int i = 0; i < 8 && !p.empty(); i++)
+		{
 			if (fs::exists(p / "run.bat", ec) || fs::exists(p / "settings.bat", ec) || fs::exists(p / "Launcher.exe", ec)) return p;
+			if (p == p.parent_path()) break; // the drive root (a port can sit at one, e.g. a subst drive)
+			p = p.parent_path();
+		}
 		return {};
 	}
 
