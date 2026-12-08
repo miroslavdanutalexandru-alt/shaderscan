@@ -338,8 +338,17 @@ namespace shaderscan
 			return p.is_absolute() ? p : root / p;
 		}
 
+		// A depth-EQUAL polygon draw gets EMULATE_DEPTH_COMPARE; TEXTURE_FORMAT_CONVERT then depends on the formats of the
+		// textures the material binds, so one program meets the EQUAL pass both with and without it. The profile's
+		// EQUAL template is the common EMULATE_DEPTH_COMPARE | TEXTURE_FORMAT_CONVERT one; programs that pipeline records
+		// show drawn with EMULATE_DEPTH_COMPARE and no TEXTURE_FORMAT_CONVERT also get that sibling.
+		bool record_edc_plain(const pipeline_record& r)
+		{
+			return (r.fp_ctrl & (0x08000000u | 0x04000000u)) == 0x08000000u;
+		}
+
 		// "PORTPSD1", u32 record size, u32 count, char subdir[32], count x { char name[80]; u8 data[record size]; }
-		std::set<u64> seed_a2c_programs(const fs::path& root)
+		std::set<u64> seed_programs(const fs::path& root, bool (*pred)(const pipeline_record&))
 		{
 			std::set<u64> out;
 			std::ifstream f(seed_file(root), std::ios::binary);
@@ -356,7 +365,7 @@ namespace shaderscan
 			{
 				pipeline_record r;
 				std::memcpy(&r, b.data() + pos + name_len, size);
-				if (record_uses_a2c(r)) out.insert(r.fragment_program_hash);
+				if (pred(r)) out.insert(r.fragment_program_hash);
 			}
 			return out;
 		}
@@ -365,11 +374,22 @@ namespace shaderscan
 		std::string a2c_line(const port_keys& k, const fs::path& root)
 		{
 			if (k.msaa) return "a2c -";
-			const std::set<u64> s = seed_a2c_programs(root);
+			const std::set<u64> s = seed_programs(root, record_uses_a2c);
 			u64 h = 1469598103934665603ull;
 			for (u64 x : s) { h ^= x; h *= 1099511628211ull; }
 			char b[64];
 			std::snprintf(b, sizeof(b), "a2c v2 %zu %016llX", s.size(), static_cast<unsigned long long>(h));
+			return b;
+		}
+
+		// in the stamp: --check rescans when the shared list's EQUAL-pass-without-format-convert programs change
+		std::string edc_line(const fs::path& root)
+		{
+			const std::set<u64> s = seed_programs(root, record_edc_plain);
+			u64 h = 1469598103934665603ull;
+			for (u64 x : s) { h ^= x; h *= 1099511628211ull; }
+			char b[64];
+			std::snprintf(b, sizeof(b), "edc v1 %zu %016llX", s.size(), static_cast<unsigned long long>(h));
 			return b;
 		}
 
@@ -385,6 +405,7 @@ namespace shaderscan
 			fs::path keys_root;
 			std::set<u64> a2c_programs; // drawn with alpha to coverage (recorded play, shared list); empty with MSAA on
 			size_t a2c_from_seed = 0;
+			std::set<u64> edc_plain_programs; // drawn in the EQUAL pass without TEXTURE_FORMAT_CONVERT (recorded play, shared list)
 
 		public:
 			const char* name() const override { return "rpcs3"; }
@@ -454,13 +475,21 @@ namespace shaderscan
 					}
 					c.log("MSAA off (upscaler, R2_MSAA or rpcs3_config.yml): %zu multisampled templates skipped\n", dropped);
 
-					a2c_programs = seed_a2c_programs(keys_root);
+					a2c_programs = seed_programs(keys_root, record_uses_a2c);
 					a2c_from_seed = a2c_programs.size();
 					for (const cache_contents* cc : { static_cast<const cache_contents*>(&recorded), learn })
 						for (const auto& r : cc->records)
 							if (!no_learn && record_uses_a2c(r)) a2c_programs.insert(r.fragment_program_hash);
 					c.log("alpha to coverage: %zu fragment programs drawn with A2C (%zu from the shared list), emulated-A2C variants added\n",
 						a2c_programs.size(), a2c_from_seed);
+				}
+				edc_plain_programs = seed_programs(keys_root, record_edc_plain);
+				{
+					const size_t from_seed = edc_plain_programs.size();
+					for (const cache_contents* cc : { static_cast<const cache_contents*>(&recorded), learn })
+						for (const auto& r : cc->records)
+							if (!no_learn && record_edc_plain(r)) edc_plain_programs.insert(r.fragment_program_hash);
+					c.log("depth-EQUAL pass: %zu fragment programs drawn without format conversion (%zu from the shared list)\n", edc_plain_programs.size(), from_seed);
 				}
 				c.log("profile: %s%s, %zu textured / %zu untextured templates, %zu pipeline states\n", prof_name.c_str(),
 					(!no_learn && learn->records.size() >= 100) ? " + learned" : "", prof.textured.size(), prof.untextured.size(), prof.props.size());
@@ -530,6 +559,7 @@ namespace shaderscan
 					const fragment_program& fp = progs.fps[fi];
 					const bool textured = fp.textures != 0;
 					const bool a2c = a2c_programs.count(fp.hash) != 0;
+					const bool edc_plain = edc_plain_programs.count(fp.hash) != 0;
 					const std::vector<u32> tds = textured ? td_combos(fp.textures, prof, TD) : std::vector<u32>{ 0 };
 					size_t vi;
 					if (auto it = fp_vp.find(fp.hash); it != fp_vp.end() && progs.vp_index.count(best(it->second))) vi = progs.vp_index[best(it->second)];
@@ -547,6 +577,9 @@ namespace shaderscan
 							st.tcc = hs.texcoord_mask;
 							st.lighting = t.centroid ? u16(hs.centroid_mask << 1) : 0;
 							st.mrt = t.mrt;
+							// ei 1: the same EQUAL pass without TEXTURE_FORMAT_CONVERT (record_edc_plain)
+							const bool edc_sib = edc_plain && (st.ctrl & (ctrl_emulate_depth_compare | ctrl_texture_format_convert)) == (ctrl_emulate_depth_compare | ctrl_texture_format_convert);
+							for (int ei = 0; ei < (edc_sib ? 2 : 1); ei++)
 							for (int pj = 0; pj < N && pj < int(t.props.size()); pj++)
 								for (size_t ci = 0; ci < tds.size(); ci++)
 									for (int ai = 0; ai < (a2c ? 2 : 1); ai++)
@@ -557,6 +590,7 @@ namespace shaderscan
 										// when the host renders with one sample.
 										fp_state sv = st;
 										sv.td = tds[ci];
+										if (ei) sv.ctrl &= ~ctrl_texture_format_convert;
 										if (ai)
 										{
 											sv.ctrl |= ctrl_alpha_to_coverage;
@@ -682,7 +716,7 @@ namespace shaderscan
 					{
 						std::ofstream stamp(st_tmp, std::ios::trunc);
 						stamp << "shaderscan " << SHADERSCAN_VERSION << "\nfp " << res.fp_programs << "\nvp " << res.vp_programs << "\nvariants " << res.fp_variants
-							  << "\nentries " << res.entries_total << "\n" << k_ctrl_rev << "\n" << keys.line() << "\n" << a2c_line(keys, keys_root) << "\nroot " << u8str(keys_root) << "\n";
+							  << "\nentries " << res.entries_total << "\n" << k_ctrl_rev << "\n" << keys.line() << "\n" << a2c_line(keys, keys_root) << "\n" << edc_line(keys_root) << "\nroot " << u8str(keys_root) << "\n";
 					}
 					fs::rename(st_tmp, out / stamp_name, ec);
 					if (ec) return c.fail("cannot write %s", u8str(out / stamp_name).c_str());
@@ -718,13 +752,14 @@ namespace shaderscan
 				int ver = 0;
 				if (!(f >> tool >> ver) || ver != SHADERSCAN_VERSION) return 1;
 				bool rev = false;
-				std::string stamped_keys, stamped_a2c, root_line;
+				std::string stamped_keys, stamped_a2c, stamped_edc, root_line;
 				while (std::getline(f, l))
 				{
 					if (l == "nothing-found") return 0;
 					if (l == k_ctrl_rev) rev = true;
 					if (l.rfind("keys ", 0) == 0) stamped_keys = l;
 					if (l.rfind("a2c ", 0) == 0) stamped_a2c = l;
+					if (l.rfind("edc ", 0) == 0) stamped_edc = l;
 					if (l.rfind("root ", 0) == 0) root_line = l.substr(5);
 				}
 				// --check only knows --out: read the settings of the root the run used (--game for an --out elsewhere)
@@ -732,7 +767,7 @@ namespace shaderscan
 				const bool have_root = !root_line.empty() && fs::is_directory(to_path(root_line.c_str()), ec);
 				const fs::path root = have_root ? to_path(root_line.c_str()) : port_keys_root(out, nullptr);
 				const port_keys now = read_port_keys_at(root);
-				const bool same_keys = stamped_keys == now.line() && stamped_a2c == a2c_line(now, root);
+				const bool same_keys = stamped_keys == now.line() && stamped_a2c == a2c_line(now, root) && stamped_edc == edc_line(root);
 				// a changed anti-aliasing / depth setting changes the keys the game asks for: rescan
 				return rev && same_keys ? 0 : 1;
 			}

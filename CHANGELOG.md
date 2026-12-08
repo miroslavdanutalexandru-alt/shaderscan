@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.10 (unreleased)
+
+- `rpcs3` (R2/R3): a depth-EQUAL polygon draw gets `EMULATE_DEPTH_COMPARE` (0x08000000, with "Emulate Special Depth
+  Comparison" on), and `TEXTURE_FORMAT_CONVERT` (0x04000000) depends on the formats of the textures the material
+  binds, so one program meets the EQUAL pass with and without it. The profile's EQUAL template is the common
+  `0x0C...` one. Programs that pipeline records (shared list, recorded play unless `--learn -`) show drawn with
+  `EMULATE_DEPTH_COMPARE` and without `TEXTURE_FORMAT_CONVERT` now also get each such variant without the format bit.
+  No hashes built in. R3 tie main pass: the 15 remaining non-pre-pass misses. The stamp gets an `edc` line (count and
+  hash of the shared list's programs), so `--check` asks for one rescan and again when that set changes.
+
 ## v1.0.9 (unreleased)
 
 - `rpcs3` (R2/R3), MSAA off: the emulated-A2C variant of a program carries the program's centroid mask
