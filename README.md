@@ -94,6 +94,9 @@ game files ──► front end (per engine) ──► program_set (dedupe by RPC
    depends on the material. Programs that pipeline records (shared list, recorded play unless `--learn -`) show drawn
    with the first bit and without the second get each `0x0C...` variant also without the format bit. The stamp
    carries the shared list's set of these programs (`edc` line).
+   **Texture dimensions from records** (`rpcs3`, v1.0.12): a referenced unit with no texture bound is 0 in RPCS3's
+   key, and 2D / cube / 3D follows the material. The dimension words pipeline records (shared list, recorded play unless
+   `--learn -`) show for a program are added to its combinations (`tdrec` stamp line).
 5. **Write** (`rpcs3`). It writes `raw\<hash>.fp` (exact guest ucode), `raw\<hash>.vp` (RSXVertexProgram data) and
    a 672-byte `pipeline_data` record per entry. The file name is built from the same four hashes RPCS3 uses (ucode
    hashes, `hash_struct(vk::pipeline_props)`, `hash_array(state params)`). Modification times are placed after every
