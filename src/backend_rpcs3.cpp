@@ -361,7 +361,7 @@ namespace shaderscan
 			return out;
 		}
 
-		// in the stamp: --check rescans when the shared list's A2C programs change (only used with MSAA off)
+		// in the stamp: --check rescans when the shared list's A2C programs change (only used with MSAA off); v2 = 1.0.9 centroid variants
 		std::string a2c_line(const port_keys& k, const fs::path& root)
 		{
 			if (k.msaa) return "a2c -";
@@ -369,7 +369,7 @@ namespace shaderscan
 			u64 h = 1469598103934665603ull;
 			for (u64 x : s) { h ^= x; h *= 1099511628211ull; }
 			char b[64];
-			std::snprintf(b, sizeof(b), "a2c %zu %016llX", s.size(), static_cast<unsigned long long>(h));
+			std::snprintf(b, sizeof(b), "a2c v2 %zu %016llX", s.size(), static_cast<unsigned long long>(h));
 			return b;
 		}
 
@@ -551,11 +551,18 @@ namespace shaderscan
 								for (size_t ci = 0; ci < tds.size(); ci++)
 									for (int ai = 0; ai < (a2c ? 2 : 1); ai++)
 									{
-										// ai 1: the same pass with the shader-emulated alpha to coverage of a single-sample surface
+										// ai 1: the same pass with the shader-emulated alpha to coverage of a single-sample surface. The
+										// guest enables A2C only on its multisampled surfaces and RPCS3 keys centroid on the guest surface's
+										// AA mode (RSXGraphEngine.cpp), so an A2C draw always carries the program's centroid mask, also
+										// when the host renders with one sample.
 										fp_state sv = st;
 										sv.td = tds[ci];
-										if (ai) sv.ctrl |= ctrl_alpha_to_coverage;
-										if (ai && sv.ctrl == st.ctrl) continue;
+										if (ai)
+										{
+											sv.ctrl |= ctrl_alpha_to_coverage;
+											sv.lighting = u16(hs.centroid_mask << 1);
+											if (sv.ctrl == st.ctrl && sv.lighting == st.lighting) continue;
+										}
 										if (std::find(fp_states[fi].begin(), fp_states[fi].end(), sv) == fp_states[fi].end()) fp_states[fi].push_back(sv);
 										entries.push_back({ int((ti * N + pj) * int(tds.size()) + int(ci)), fi, fi, vi, progs.vps[vi].output_mask, sv, t.props[size_t(pj)] });
 									}

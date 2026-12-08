@@ -85,7 +85,9 @@ game files ──► front end (per engine) ──► program_set (dedupe by RPC
    with A2C are taken from pipeline records: the port's shared list (`tools\pipeline_seed.bin` or
    `PORT_SHADER_SEED_FILE`, which a new player has) and recorded play (not with `--learn -`). A record counts when
    its fragment control has the bit or its pipeline state has host A2C on. Each of those programs gets every chosen
-   variant twice, with and without the bit; no other program changes. The stamp carries the shared list's A2C
+   variant with and without the bit; the variant with the bit carries the program's centroid mask (v1.0.9): RPCS3 keys
+   centroid on the guest surface's AA mode, which is multisampled for every A2C draw even when the host renders
+   single-sample. No other program changes. The stamp carries the shared list's A2C
    programs, so `--check` rescans when they change.
 5. **Write** (`rpcs3`). It writes `raw\<hash>.fp` (exact guest ucode), `raw\<hash>.vp` (RSXVertexProgram data) and
    a 672-byte `pipeline_data` record per entry. The file name is built from the same four hashes RPCS3 uses (ucode

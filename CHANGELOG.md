@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.0.9 (unreleased)
+
+- `rpcs3` (R2/R3), MSAA off: the emulated-A2C variant of a program carries the program's centroid mask
+  (`fp_lighting_flags`) instead of the template's. RPCS3 keys centroid on the guest surface's AA mode and the guest uses
+  A2C only on its multisampled surfaces, so every A2C draw has it, also when the host renders single-sample (1.0.8 wrote
+  these variants without it). Programs without centroid inputs are unchanged. R3 tie pre-pass: 65/65. Stamp
+  `a2c v2 ...` (one rescan); other programs, MSAA on, R1 and R2 unchanged.
+
 ## v1.0.8 (unreleased)
 
 - `rpcs3` (R2/R3), MSAA off: fragment programs the game draws with alpha to coverage also get their variants with
