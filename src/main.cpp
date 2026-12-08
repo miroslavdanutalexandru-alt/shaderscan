@@ -47,6 +47,8 @@ static void usage()
 		"  --progress           machine-readable progress on stdout (@progress/@done/@error lines)\n"
 		"  --check              exit 0 if the cache is already seeded by this version, 1 otherwise\n"
 		"  --verify <dir>       load a cache like the renderer does and re-derive every key; exit 0 when consistent\n"
+		"  --prune-invalid <dir>  move entries the renderer would reject or that are torn (truncated) to\n"
+		"                       <dir>_quarantine (same relative paths); -q lists only the totals\n"
 		"  --emit-profile <f> <symbol>   write the back end's profile learned from --learn as a C include\n"
 		"  -q                   quiet\n"
 		"  --version            print the release, the cache stamp version and the built-in back ends\n"
@@ -101,6 +103,7 @@ namespace
 		const char* emit_file = nullptr;
 		const char* emit_symbol = nullptr;
 		const char* verify_dir = nullptr;
+		const char* prune_dir = nullptr;
 		bool check = false;
 		for (int i = 1; i < argc; i++)
 		{
@@ -124,6 +127,7 @@ namespace
 			else if (a == "--check") check = true;
 			else if (a == "--progress") g_machine = true;
 			else if (a == "--verify") verify_dir = next();
+			else if (a == "--prune-invalid") prune_dir = next();
 			else if (a == "-q") o.verbose = 0;
 			else if (a == "--emit-profile") { emit_file = next(); emit_symbol = next(); }
 			else if (a == "-h" || a == "--help") { usage(); return 0; }
@@ -164,6 +168,12 @@ namespace
 		}
 
 		if (check) return shaderscan_needs_run(o.out_dir);
+
+		if (prune_dir)
+		{
+			const int rc = shaderscan_prune_invalid(&o, prune_dir);
+			return rc < 0 ? SHADERSCAN_FAILED : rc;
+		}
 
 		if (verify_dir)
 		{

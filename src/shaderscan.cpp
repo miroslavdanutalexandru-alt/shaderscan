@@ -322,3 +322,48 @@ extern "C" int shaderscan_verify(const shaderscan_opts* opts, const char* dir)
 	}
 	return be->verify(*opts, to_path(dir), stdout);
 }
+
+extern "C" int shaderscan_prune_invalid(const shaderscan_opts* opts, const char* dir)
+{
+	if (!opts || !dir) return SHADERSCAN_FAILED;
+	std::string why;
+	const auto be = select_backend(opts->backend, opts->game_dir, dir, &why);
+	if (!be)
+	{
+		std::fprintf(stderr, "shaderscan: %s\n", why.c_str());
+		return SHADERSCAN_FAILED;
+	}
+	const fs::path root = to_path(dir);
+	std::vector<fs::path> bad;
+	if (be->invalid_files(*opts, root, bad) < 0)
+	{
+		std::fprintf(stderr, "shaderscan: --prune-invalid is not supported by the %s back end\n", be->name());
+		return SHADERSCAN_FAILED;
+	}
+	std::sort(bad.begin(), bad.end());
+	bad.erase(std::unique(bad.begin(), bad.end()), bad.end());
+	fs::path q = root;
+	if (!q.has_filename()) q = q.parent_path();
+	q = q.parent_path() / (q.filename().native() + fs::path("_quarantine").native());
+	unsigned moved = 0, failed = 0;
+	for (const auto& p : bad)
+	{
+		std::error_code ec;
+		const fs::path dst = q / p.lexically_relative(root);
+		fs::create_directories(dst.parent_path(), ec);
+		ec.clear();
+		if (fs::exists(dst, ec)) fs::remove(dst, ec);
+		fs::rename(p, dst, ec);
+		if (ec)
+		{
+			failed++;
+			std::fprintf(stderr, "shaderscan: cannot move %s: %s\n", u8str(p).c_str(), ec.message().c_str());
+			continue;
+		}
+		moved++;
+		if (opts->verbose) std::printf("  quarantined %s\n", u8str(p.lexically_relative(root)).c_str());
+	}
+	std::printf("prune-invalid %s: %u invalid, %u moved to %s%s\n", u8str(root).c_str(), unsigned(bad.size()), moved, u8str(q).c_str(),
+		failed ? " (some could not be moved)" : "");
+	return failed ? SHADERSCAN_FAILED : 0;
+}

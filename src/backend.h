@@ -67,6 +67,9 @@ namespace shaderscan
 		virtual int needs_run(const std::filesystem::path& out) const = 0;
 		// Re-derive every key of a recorded cache; prints a report, returns 0 when consistent.
 		virtual int verify(const shaderscan_opts& o, const std::filesystem::path& dir, std::FILE* report) = 0;
+		// --prune-invalid: files of a recorded cache the runtime would reject or that are torn (cut off by a crash or
+		// a full disk), without compiling anything. -1 = not supported by this back end.
+		virtual int invalid_files(const shaderscan_opts&, const std::filesystem::path& /*dir*/, std::vector<std::filesystem::path>& /*out*/) { return -1; }
 		// --emit-profile: write what was learned from o.learn_dir (or o.out_dir) as an embeddable C include.
 		virtual int emit_profile(const shaderscan_opts&, std::FILE*, const char* /*symbol*/) { return -1; }
 	};

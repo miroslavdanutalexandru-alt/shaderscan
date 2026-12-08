@@ -70,6 +70,12 @@ game files ──► front end (per engine) ──► program_set (dedupe by RPC
    them are added too (`rpcs3`): `EMULATE_DEPTH_COMPARE` (0x08000000, depth-EQUAL passes) always, and
    `TEXTURE_FORMAT_CONVERT` (0x04000000, bound textures that need a format remap) when the template was used at least
    half as often as the least used chosen one. Each keeps its own learned pipeline state.
+   Templates are ranked per **pass class** (`rpcs3`): the fragment program's own control bits that mark the kind of
+   pass (alpha kill / `KIL`, depth export, 32-bit registers, ...; mask `0xCE`). The embedded profiles carry `W` lines
+   (`scripts\add_class_weights.py`) counting how often each template served each class in recorded play, so an
+   alpha-tested program gets alpha-test templates first and a post-process program does not get MSAA ones.
+   When the port's settings turn MSAA off (an upscaler, `RSX_FSR` > 0, `R2_MSAA=0`, or `MSAA: Disabled` in
+   `rpcs3_config.yml`), multisampled templates are skipped: the game would never ask for them.
 5. **Write** (`rpcs3`). It writes `raw\<hash>.fp` (exact guest ucode), `raw\<hash>.vp` (RSXVertexProgram data) and
    a 672-byte `pipeline_data` record per entry. The file name is built from the same four hashes RPCS3 uses (ucode
    hashes, `hash_struct(vk::pipeline_props)`, `hash_array(state params)`). Modification times are placed after every
@@ -141,6 +147,7 @@ shaderscan --game <port or USRDIR dir> --out <shader cache dir> [options]
   --progress           machine-readable progress on stdout (@progress/@done/@error lines)
   --check              exit 0 if the cache is already seeded by this version, 1 otherwise
   --verify <dir>       load a cache like the renderer does and re-derive every key; exit 0 when consistent
+  --prune-invalid <dir>  move entries that fail --verify's checks (torn/truncated) to <dir>_quarantine
   --emit-profile <f> <symbol>   write the back end's profile learned from --learn as a C include
   -q                   quiet
   --version            print the release, the cache stamp version and the built-in back ends
@@ -222,6 +229,11 @@ missing. `--clean` removes only what the manifest lists, never entries the game 
 It then **re-derives the file name** from the raw programs and the record. Run on a cache RPCS3 itself wrote, it is
 a check of shaderscan's hashing. Run on generated output, it shows RPCS3 will accept and correctly key every entry.
 `r1d3d12` re-derives every `.hlsl` key and recompiles each one, comparing against its `.dxbc`.
+
+`--prune-invalid <dir>` moves every entry that fails these checks (a short or torn record, a missing or torn raw
+program; `r1d3d12`: an empty file, a `.dxbc` whose container header or size is wrong, an `.hlsl` whose key does not
+re-derive) to `<dir>_quarantine\` with the same relative path. Nothing is deleted. Run it after a crash or a full
+disk tore the cache; run `--verify` afterwards to confirm.
 
 ## Results
 

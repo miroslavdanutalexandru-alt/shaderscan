@@ -68,6 +68,14 @@ namespace shaderscan
 			"RSX_FSR_REACTIVE", "RSX_FP_EXTOPS", "RSX_FP_RFL", "RSX_FOG", "RSX_FLAT_SHADE", "RSX_TWO_SIDE_LIGHT", "RSX_BORDER_COLOR",
 			"RSX_VS_STRICT", "RSX_FP_PRECISION", "RSX_VTX_EXACT", "RSX_GUEST_SAMPLER", "RSX_GUEST_SAMPLER_ADDR", "RSX_S0_POINT",
 			"RSX_FP_FINITE" };
+		// Port switches that change which shader text the game asks for, appended to the stamp's env line only when
+		// set (so a default install keeps its stamp): RSX_FSR_MV_PRUNE picks the motion-vector VS text seeded here;
+		// the others change the draw-state variants (shadow taps / scale, clamp, mirror, texel-addressed sizes,
+		// shadow-map compare, fragment control) the game builds, which --learn re-learns from the recorded cache.
+		// Not here: frame generation, upscaler preset, output resolution, fps cap, audio (no shader text).
+		const char* const k_env_keys_ext[] = { "RSX_FSR_MV_PRUNE", "RFOM_SHADOW_TAPS", "RFOM_SHADOW_SCALE", "RSX_FP_CTRL_AUTO", "RSX_TEX_CLAMP",
+			"RSX_MIRROR", "RSX_NPOT_CLAMP", "RSX_UNNORM", "RSX_UNNORM_RTSIZE", "RSX_UNNORM_CLAMP", "RSX_SHADOWMAP", "RSX_ZETA_AS_COLOR",
+			"RSX_ZETA_KEYED" };
 
 		// ---- the game's environment: run.bat's / settings.bat's `set "K=V"` lines win over this process's ----------
 
@@ -98,11 +106,13 @@ namespace shaderscan
 			std::map<std::string, std::string> bat, env;
 			read_bat(root / "run.bat", bat);
 			read_bat(root / "settings.bat", bat);
-			for (const char* k : k_env_keys)
+			auto take = [&](const char* k)
 			{
 				if (auto it = bat.find(k); it != bat.end()) env[k] = it->second;
 				else if (const char* v = std::getenv(k)) env[k] = v;
-			}
+			};
+			for (const char* k : k_env_keys) take(k);
+			for (const char* k : k_env_keys_ext) take(k);
 			return env;
 		}
 
@@ -114,6 +124,8 @@ namespace shaderscan
 				auto it = env.find(k);
 				s += std::string(k) + "=" + (it != env.end() ? it->second : "") + ";";
 			}
+			for (const char* k : k_env_keys_ext)
+				if (auto it = env.find(k); it != env.end() && !it->second.empty()) s += std::string(k) + "=" + it->second + ";";
 			return s;
 		}
 
@@ -697,6 +709,11 @@ namespace shaderscan
 			void apply_env()
 			{
 				for (const char* k : k_env_keys)
+				{
+					auto it = env.find(k);
+					_putenv_s(k, it != env.end() ? it->second.c_str() : "");
+				}
+				for (const char* k : k_env_keys_ext)
 				{
 					auto it = env.find(k);
 					_putenv_s(k, it != env.end() ? it->second.c_str() : "");
@@ -1307,6 +1324,32 @@ namespace shaderscan
 				const bool ok = !mismatch && !bad_name && !differ && !fail;
 				std::fprintf(rep, "%s\n", ok ? "OK" : "FAILED");
 				return ok ? 0 : 1;
+			}
+
+			// shc_compile_ex loads <key>.dxbc as it is (the key is the only check), so a torn one fails pipeline
+			// creation every launch; without it the game compiles the shader again. A .hlsl whose key does not
+			// re-derive would make the precompile ("Rebuild shader cache") build the wrong bytecode for its key.
+			int invalid_files(const shaderscan_opts&, const fs::path& dir, std::vector<fs::path>& out) override
+			{
+				std::error_code ec;
+				for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+				{
+					u64 k;
+					const std::string ext = lower(u8str(it->path().extension()));
+					if ((ext != ".hlsl" && ext != ".dxbc") || !parse_key(u8str(it->path().stem()), k)) continue;
+					std::vector<u8> d;
+					if (!read_file(it->path(), d) || d.empty()) { out.push_back(it->path()); continue; }
+					if (ext == ".dxbc")
+					{
+						// DXBC container: "DXBC", 16-byte checksum, version, total size at byte 24
+						if (d.size() < 32 || std::memcmp(d.data(), "DXBC", 4) || le32(d.data() + 24) != d.size()) out.push_back(it->path());
+						continue;
+					}
+					const std::string t(d.begin(), d.end());
+					if (shc_key("ps_5_0", t) != k && shc_key("vs_5_0", t) != k && shc_key("vs_5_0", t, true) != k && shc_key("cs_5_0", t) != k)
+						out.push_back(it->path());
+				}
+				return 0;
 			}
 
 			int emit_profile(const shaderscan_opts& o, std::FILE* f, const char* symbol) override

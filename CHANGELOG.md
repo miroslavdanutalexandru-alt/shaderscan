@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.0.7 (unreleased)
+
+- `rpcs3` (R2/R3): state templates are ranked per pass class (the fragment program's control bits `0xCE`: alpha
+  kill, depth export, 32-bit registers, ...), learned from recorded play as `W` lines in `profiles\r2_profile.inc`
+  and `r3_profile.inc` (`scripts\add_class_weights.py`). Same `--variants`, better picks. Control revision
+  `ctrlvar 2`: `--check` asks for one rescan.
+- `rpcs3`: the stamp records the port settings that change pipeline keys (MSAA from `RSX_FSR` / `R2_MSAA` /
+  `rpcs3_config.yml`, `R2_HIGHP_Z`); `--check` rescans when one changes. With MSAA off, multisampled
+  (`ROP_MULTISAMPLED`) templates are skipped.
+- `r1d3d12`: the environment fingerprint also covers the translator switches that change shader text
+  (`RSX_FSR_MV_PRUNE`, `RFOM_SHADOW_TAPS`, `RFOM_SHADOW_SCALE`, `RSX_FP_CTRL_AUTO`, `RSX_TEX_CLAMP`, `RSX_MIRROR`,
+  `RSX_NPOT_CLAMP`, `RSX_UNNORM*`, `RSX_SHADOWMAP`, `RSX_ZETA_*`), read from the game's settings like the others.
+  Only set switches are added, so default stamps are unchanged. `RSX_FSR_MV_PRUNE` is now read from settings.bat too.
+- New `--prune-invalid <dir>`: moves torn or truncated cache entries (both back ends) to `<dir>_quarantine`.
+
 ## v1.0.6 (unreleased)
 
 `r1d3d12` back end (Resistance: Fall of Man): matches the port's `RSX_FP_FINITE` (default 1, wip/r1-fpfinite): the

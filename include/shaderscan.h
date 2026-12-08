@@ -101,6 +101,11 @@ int shaderscan_needs_run(const char* out_dir);
  * to stdout. 0 = consistent. */
 int shaderscan_verify(const shaderscan_opts* opts, const char* dir);
 
+/* Moves the entries of dir that fail the loader's checks or are torn (truncated by a crash or a full disk) to
+ * <dir>_quarantine, keeping their relative paths, and prints what was moved. 0 = done (also when nothing was
+ * invalid), SHADERSCAN_FAILED when the back end cannot check dir or a file could not be moved. */
+int shaderscan_prune_invalid(const shaderscan_opts* opts, const char* dir);
+
 /* Runtime harvest (src/ingest.cpp): analyse + hash one program exactly as RPCS3 does (FP: leading NOP slots are
  * skipped, the walk stops at END) and, when out_dir is set, store it as <out_dir>\raw\<hash>.fp/.vp if missing.
  * Thread-safe; no pipeline entry is written (pair it with recorded state via shaderscan_run's learn pass). */
