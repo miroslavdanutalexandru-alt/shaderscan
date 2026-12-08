@@ -19,7 +19,8 @@
   Only set switches are added, so default stamps are unchanged. `RSX_FSR_MV_PRUNE` is now read from settings.bat too.
 - New `--prune-invalid <dir>`: moves torn or truncated cache entries (both back ends) to `<dir>_quarantine`. It skips
   files changed in the last 30 s and any whose size or time changes before the move (the game writes entries in
-  place), refuses while a game exe under the port root is running unless `--force`, and never overwrites an earlier
+  place), refuses while a game exe under `--game` or the port root of either `--game` or the cache dir (junctions and
+  subst drives resolved) is running unless `--force`, and never overwrites an earlier
   quarantined copy (`.1`, `.2`, ... suffix).
 
 ## v1.0.6 (unreleased)

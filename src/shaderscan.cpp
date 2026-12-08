@@ -338,26 +338,62 @@ namespace
 		return s;
 	}
 
-	// The port root a cache dir belongs to: --game, else the nearest parent with run.bat / settings.bat / Launcher.exe.
-	fs::path prune_port_root(const shaderscan_opts& o, const fs::path& dir)
+	// The final path (junctions, symlinks and subst drives resolved), lower case, with a trailing separator.
+	std::wstring final_prefix(const fs::path& p)
 	{
 		std::error_code ec;
-		if (o.game_dir && *o.game_dir) return fs::absolute(to_path(o.game_dir), ec);
-		fs::path p = fs::absolute(dir, ec);
-		for (int i = 0; i < 6 && p.has_relative_path(); i++, p = p.parent_path())
+		std::wstring w = fs::weakly_canonical(fs::absolute(p, ec), ec).wstring();
+		if (ec) w = fs::absolute(p, ec).lexically_normal().wstring();
+#ifdef _WIN32
+		const HANDLE h = CreateFileW(w.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+			FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+		if (h != INVALID_HANDLE_VALUE)
+		{
+			wchar_t buf[MAX_PATH * 4];
+			const DWORD n = GetFinalPathNameByHandleW(h, buf, DWORD(std::size(buf)), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+			if (n > 0 && n < std::size(buf))
+			{
+				w.assign(buf, n);
+				if (w.rfind(L"\\\\?\\UNC\\", 0) == 0) w = L"\\\\" + w.substr(8);
+				else if (w.rfind(L"\\\\?\\", 0) == 0) w = w.substr(4);
+			}
+			CloseHandle(h);
+		}
+#endif
+		w = lower(w);
+		while (!w.empty() && (w.back() == L'\\' || w.back() == L'/')) w.pop_back();
+		return w + L'\\';
+	}
+
+	// The nearest parent of p (or p) with run.bat / settings.bat / Launcher.exe, or empty.
+	fs::path marked_root(const fs::path& start)
+	{
+		std::error_code ec;
+		fs::path p = fs::absolute(start, ec);
+		for (int i = 0; i < 8 && p.has_relative_path(); i++, p = p.parent_path())
 			if (fs::exists(p / "run.bat", ec) || fs::exists(p / "settings.bat", ec) || fs::exists(p / "Launcher.exe", ec)) return p;
 		return {};
 	}
 
-	// A running process whose image lies under the port root (the game writes its caches in place), other than the
-	// launcher / installer / tools. Returns its path, or empty.
-	std::string running_game_exe(const fs::path& root)
+	// Every root a running game exe could sit under: --game, the port above it, and the port above the cache dir.
+	std::vector<std::wstring> prune_port_roots(const shaderscan_opts& o, const fs::path& dir)
+	{
+		std::vector<fs::path> c;
+		if (o.game_dir && *o.game_dir) { c.push_back(to_path(o.game_dir)); c.push_back(marked_root(to_path(o.game_dir))); }
+		c.push_back(marked_root(dir));
+		std::vector<std::wstring> r;
+		for (const auto& p : c)
+			if (!p.empty())
+				if (const std::wstring w = final_prefix(p); std::find(r.begin(), r.end(), w) == r.end()) r.push_back(w);
+		return r;
+	}
+
+	// A running process whose image lies under one of the roots (the game writes its caches in place), other than the
+	// launcher / installer / tools. Image paths are resolved the same way. Returns its path, or empty.
+	std::string running_game_exe(const std::vector<std::wstring>& roots)
 	{
 #ifdef _WIN32
-		if (root.empty()) return {};
-		std::wstring pre = lower(root.lexically_normal().wstring());
-		while (!pre.empty() && (pre.back() == L'\\' || pre.back() == L'/')) pre.pop_back();
-		pre += L'\\';
+		if (roots.empty()) return {};
 		const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
 		if (snap == INVALID_HANDLE_VALUE) return {};
 		std::string found;
@@ -366,23 +402,26 @@ namespace
 		for (BOOL ok = Process32FirstW(snap, &pe); ok && found.empty(); ok = Process32NextW(snap, &pe))
 		{
 			if (pe.th32ProcessID == GetCurrentProcessId()) continue;
+			const std::wstring name = lower(pe.szExeFile);
+			if (name == L"launcher.exe" || name == L"setup.exe" || name == L"hduipack.exe" || name == L"shaderscan.exe") continue;
 			const HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
 			if (!h) continue;
 			wchar_t buf[MAX_PATH * 4];
 			DWORD n = DWORD(std::size(buf));
 			if (QueryFullProcessImageNameW(h, 0, buf, &n))
 			{
-				const std::wstring img = lower(std::wstring(buf, n));
-				const std::wstring name = fs::path(img).filename().wstring();
-				if (img.rfind(pre, 0) == 0 && name != L"launcher.exe" && name != L"setup.exe" && name != L"hduipack.exe" && name != L"shaderscan.exe")
-					found = u8str(fs::path(std::wstring(buf, n)));
+				const fs::path img(std::wstring(buf, n));
+				std::wstring fin = final_prefix(img);
+				fin.pop_back();
+				for (const auto& r : roots)
+					if (fin.rfind(r, 0) == 0) { found = u8str(img); break; }
 			}
 			CloseHandle(h);
 		}
 		CloseHandle(snap);
 		return found;
 #else
-		(void)root;
+		(void)roots;
 		return {};
 #endif
 	}
@@ -402,7 +441,7 @@ extern "C" int shaderscan_prune_invalid(const shaderscan_opts* opts, const char*
 	const fs::path root = to_path(dir);
 	if (!opts->force)
 	{
-		const std::string exe = running_game_exe(prune_port_root(*opts, root));
+		const std::string exe = running_game_exe(prune_port_roots(*opts, root));
 		if (!exe.empty())
 		{
 			std::fprintf(stderr, "shaderscan: %s is running and may still be writing this cache; close it or pass --force\n", exe.c_str());

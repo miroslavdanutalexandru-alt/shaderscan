@@ -240,8 +240,9 @@ a check of shaderscan's hashing. Run on generated output, it shows RPCS3 will ac
 program; `r1d3d12`: an empty file, a `.dxbc` whose container header or size is wrong, an `.hlsl` whose key does not
 re-derive) to `<dir>_quarantine\` with the same relative path. Nothing is deleted; an earlier quarantined copy is
 kept (the new one gets a `.1`, `.2`, ... suffix). The game writes entries in place, so files changed in the last 30 s,
-or whose size or time changes just before the move, are skipped, and it refuses to run while a game exe under the port
-root (`--game`, else the nearest parent with `run.bat` / `settings.bat` / `Launcher.exe`) is running unless `--force`.
+or whose size or time changes just before the move, are skipped, and it refuses to run while a game exe is running
+under `--game`, the port above it, or the port above the cache dir (the nearest parent with `run.bat` /
+`settings.bat` / `Launcher.exe`), unless `--force`. Paths are compared after resolving junctions and subst drives.
 Run it after a crash or a full disk tore the cache; run `--verify` afterwards to confirm.
 
 ## Results
