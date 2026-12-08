@@ -137,6 +137,9 @@ namespace shaderscan
 		// when it was used at least half as often as the least used base template.
 		// in the stamp: caches written before these variants existed are rescanned by --check
 		constexpr const char* k_ctrl_rev = "ctrlvar 2";
+		// Extra templates per fragment program from its pass class (W lines): the class's most used templates that the
+		// global top K + siblings did not already pick.
+		constexpr int k_class_variants = 2;
 
 		std::vector<pick> pick_templates(const std::vector<state_template>& list, int K, bool textured)
 		{
@@ -245,11 +248,15 @@ namespace shaderscan
 			}
 		}
 
-		// out = <port>\shadercache\rpcs3\shaders_cache; settings.bat / run.bat win over this process's environment
-		port_keys read_port_keys(const fs::path& out)
+		// The port root: out = <port>\shadercache\rpcs3\shaders_cache, else --game (an --out elsewhere, e.g. a test
+		// scan). settings.bat / run.bat win over this process's environment.
+		port_keys read_port_keys(const fs::path& out, const char* game_dir = nullptr)
 		{
 			std::error_code ec;
-			const fs::path root = fs::absolute(out, ec).parent_path().parent_path().parent_path();
+			fs::path root = fs::absolute(out, ec).parent_path().parent_path().parent_path();
+			auto has_settings = [&](const fs::path& r)
+			{ return fs::exists(r / "settings.bat", ec) || fs::exists(r / "run.bat", ec) || fs::exists(r / "rpcs3_config.yml", ec); };
+			if (!has_settings(root) && game_dir && *game_dir && has_settings(to_path(game_dir))) root = to_path(game_dir);
 			std::map<std::string, std::string> bat;
 			read_bat_vars(root / "run.bat", bat);
 			read_bat_vars(root / "settings.bat", bat);
@@ -279,7 +286,7 @@ namespace shaderscan
 		class rpcs3_backend final : public backend
 		{
 			std::string version;
-			int K = 6, N = 1, TD = 2;
+			int K = 6, N = 1, TD = 2, KC = k_class_variants;
 			cache_contents existing, recorded, learned_cache;
 			const cache_contents* learn = nullptr;
 			bool no_learn = false;
@@ -297,6 +304,7 @@ namespace shaderscan
 				K = o.variants > 0 ? o.variants : 6;
 				N = o.props > 0 ? o.props : 1;
 				TD = o.td_max > 0 ? o.td_max : 2;
+				KC = o.class_variants > 0 ? o.class_variants : o.class_variants < 0 ? 0 : k_class_variants;
 
 				// ---- existing cache + state profile
 				read_cache(out, version, existing);
@@ -339,7 +347,7 @@ namespace shaderscan
 				prof = base;
 				if (!no_learn && learn->records.size() >= 100) prof = merge_profiles(learn_profile(*learn), base);
 				if (prof.empty() || prof.props.empty()) return c.fail("no state profile: build with profiles\\*.inc or pass --learn <cache>");
-				keys = read_port_keys(out);
+				keys = read_port_keys(out, o.game_dir);
 				if (!keys.msaa)
 				{
 					// no multisampled surface in this setup: those templates' entries would never be asked for
@@ -380,21 +388,35 @@ namespace shaderscan
 				auto best = [](const std::map<u64, unsigned>& m) { u64 b = 0; unsigned n = 0; for (auto& [h, k] : m) if (k > n) { n = k; b = h; } return b; };
 
 				// ---- variants
-				// Templates ordered for a program class: the states programs with the same static control bits were
-				// drawn with first (a KIL program gets the alpha-test / A2C passes, a depth-export one its own pass),
-				// then the rest in global order. Without class weights (old profiles) this is the global order.
-				std::map<std::pair<bool, u32>, std::vector<state_template>> class_lists;
-				auto by_class = [&](bool textured, u32 cls) -> const std::vector<state_template>&
+				// The global top K (+ runtime-bit siblings), then up to KC templates the program's pass class (its static
+				// control bits: a KIL program gets its alpha-test / A2C passes, a depth-export one its own pass) was drawn
+				// with in recorded play and the global picks missed. Without class weights (old profiles): none.
+				const std::vector<pick> picks_tex = pick_templates(prof.textured, K, true), picks_untex = pick_templates(prof.untextured, K, false);
+				std::map<std::pair<bool, u32>, std::vector<pick>> class_picks;
+				auto by_class = [&](bool textured, u32 cls) -> const std::vector<pick>&
 				{
-					auto [it, fresh] = class_lists.try_emplace({ textured, cls });
+					auto [it, fresh] = class_picks.try_emplace({ textured, cls });
 					if (fresh)
 					{
-						it->second = textured ? prof.textured : prof.untextured;
-						std::stable_sort(it->second.begin(), it->second.end(), [cls](const state_template& a, const state_template& b)
+						const std::vector<state_template>& list = textured ? prof.textured : prof.untextured;
+						std::vector<pick>& out = it->second;
+						out = textured ? picks_tex : picks_untex;
+						std::vector<std::pair<u64, int>> ranked;
+						for (int j = 0; j < int(list.size()); j++)
+							if (auto w = list[size_t(j)].class_weight.find(cls); w != list[size_t(j)].class_weight.end() && w->second) ranked.push_back({ w->second, j });
+						std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+						int added = 0;
+						for (const auto& [w, j] : ranked)
 						{
-							auto wa = a.class_weight.find(cls), wb = b.class_weight.find(cls);
-							return (wa != a.class_weight.end() ? wa->second : 0) > (wb != b.class_weight.end() ? wb->second : 0);
-						});
+							if (added >= KC) break;
+							const state_template& s = list[size_t(j)];
+							const bool dup = std::any_of(out.begin(), out.end(), [&](const pick& p)
+							{
+								const state_template& o = list[size_t(p.index)];
+								return p.ctrl_hi == s.ctrl_hi && o.centroid == s.centroid && o.mrt == s.mrt;
+							});
+							if (!dup) { out.push_back({ j, s.ctrl_hi, false }); added++; }
+						}
 					}
 					return it->second;
 				};
@@ -411,8 +433,8 @@ namespace shaderscan
 					else vi = rr_vp++ % progs.vps.size();
 					for (const auto& hs : fp.states)
 					{
-						const std::vector<state_template>& list = by_class(textured, hs.shader_ctrl & fp_class_mask);
-						const std::vector<pick> picks = pick_templates(list, K, textured);
+						const std::vector<state_template>& list = textured ? prof.textured : prof.untextured;
+						const std::vector<pick>& picks = by_class(textured, hs.shader_ctrl & fp_class_mask);
 						for (int ti = 0; ti < int(picks.size()); ti++)
 						{
 							const state_template& t = list[size_t(picks[size_t(ti)].index)];

@@ -40,6 +40,7 @@ static void usage()
 		"  --variants <K>       state templates per fragment program (default 6; r1d3d12: 4)\n"
 		"  --props <N>          pipeline states per fragment variant (default 1)\n"
 		"  --td <M>             texture-dimension combinations per variant (default 2)\n"
+		"  --class-variants <C> rpcs3: extra templates per program from its pass class (default 2, 0 = none)\n"
 		"  --cache-version <v>  pipeline directory version (default v1.95)\n"
 		"  --deep               scan every archived file, not only shader containers\n"
 		"  --dry-run            count only\n"
@@ -121,6 +122,7 @@ namespace
 			else if (a == "--variants") o.variants = std::atoi(next());
 			else if (a == "--props") o.props = std::atoi(next());
 			else if (a == "--td") o.td_max = std::atoi(next());
+		else if (a == "--class-variants") { o.class_variants = std::atoi(next()); if (!o.class_variants) o.class_variants = -1; }
 			else if (a == "--deep") o.deep = 1;
 			else if (a == "--dry-run") o.dry_run = 1;
 			else if (a == "--clean") o.clean = 1;

@@ -70,10 +70,11 @@ game files ──► front end (per engine) ──► program_set (dedupe by RPC
    them are added too (`rpcs3`): `EMULATE_DEPTH_COMPARE` (0x08000000, depth-EQUAL passes) always, and
    `TEXTURE_FORMAT_CONVERT` (0x04000000, bound textures that need a format remap) when the template was used at least
    half as often as the least used chosen one. Each keeps its own learned pipeline state.
-   Templates are ranked per **pass class** (`rpcs3`): the fragment program's own control bits that mark the kind of
-   pass (alpha kill / `KIL`, depth export, 32-bit registers, ...; mask `0xCE`). The embedded profiles carry `W` lines
-   (`scripts\add_class_weights.py`) counting how often each template served each class in recorded play, so an
-   alpha-tested program gets alpha-test templates first and a post-process program does not get MSAA ones.
+   **Pass class** (`rpcs3`): the fragment program's own control bits that mark the kind of pass (alpha kill / `KIL`,
+   depth export, 32-bit registers, ...; mask `0xCE`). The embedded profiles carry `W` lines
+   (`scripts\add_class_weights.py`) counting how often each template served each class in recorded play. After the
+   global top `--variants` (and siblings), each program also gets up to `--class-variants` templates its class was
+   drawn with that the global picks missed, so wider guesses go only where the pass type was seen.
    When the port's settings turn MSAA off (an upscaler, `RSX_FSR` > 0, `R2_MSAA=0`, or `MSAA: Disabled` in
    `rpcs3_config.yml`), multisampled templates are skipped: the game would never ask for them.
 5. **Write** (`rpcs3`). It writes `raw\<hash>.fp` (exact guest ucode), `raw\<hash>.vp` (RSXVertexProgram data) and
@@ -140,6 +141,7 @@ shaderscan --game <port or USRDIR dir> --out <shader cache dir> [options]
   --variants <K>       state templates per fragment program (default 6; r1d3d12: 4)
   --props <N>          pipeline states per fragment variant (default 1)
   --td <M>             texture-dimension combinations per variant (default 2)
+  --class-variants <C> rpcs3: extra templates per program from its pass class (default 2, 0 = none)
   --cache-version <v>  pipeline directory version (default v1.95)
   --deep               scan every archived file, not only shader containers
   --dry-run            count only

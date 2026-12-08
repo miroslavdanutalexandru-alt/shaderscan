@@ -2,10 +2,10 @@
 
 ## v1.0.7 (unreleased)
 
-- `rpcs3` (R2/R3): state templates are ranked per pass class (the fragment program's control bits `0xCE`: alpha
-  kill, depth export, 32-bit registers, ...), learned from recorded play as `W` lines in `profiles\r2_profile.inc`
-  and `r3_profile.inc` (`scripts\add_class_weights.py`). Same `--variants`, better picks. Control revision
-  `ctrlvar 2`: `--check` asks for one rescan.
+- `rpcs3` (R2/R3): per pass class (the fragment program's control bits `0xCE`: alpha kill, depth export, 32-bit
+  registers, ...) up to `--class-variants` (default 2) extra templates that class was drawn with, learned from
+  recorded play as `W` lines in `profiles\r2_profile.inc` and `r3_profile.inc` (`scripts\add_class_weights.py`).
+  Control revision `ctrlvar 2`: `--check` asks for one rescan.
 - `rpcs3`: the stamp records the port settings that change pipeline keys (MSAA from `RSX_FSR` / `R2_MSAA` /
   `rpcs3_config.yml`, `R2_HIGHP_Z`); `--check` rescans when one changes. With MSAA off, multisampled
   (`ROP_MULTISAMPLED`) templates are skipped.

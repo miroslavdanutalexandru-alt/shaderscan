@@ -60,6 +60,8 @@ typedef struct shaderscan_opts
 	/* front-end discovery inside containers: "tables" (the engine's own index, byte-scan fallback), "scan"
 	 * (byte-scan only) or NULL/"both" (byte-scan plus tables, deduplicated) */
 	const char* discovery;
+	/* rpcs3: extra state templates per fragment program from its pass class (0 = default, < 0 = none) */
+	int class_variants;
 } shaderscan_opts;
 
 /* One pipeline state in the selected back end's own record format (rpcs3: the 672-byte pipeline_storage record;
