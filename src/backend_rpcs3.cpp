@@ -344,13 +344,13 @@ namespace shaderscan
 		// show drawn with EMULATE_DEPTH_COMPARE and no TEXTURE_FORMAT_CONVERT also get that sibling.
 		bool record_edc_plain(const pipeline_record& r)
 		{
-			return (r.fp_ctrl & (0x08000000u | 0x04000000u)) == 0x08000000u;
+			return (r.fp_ctrl & (ctrl_emulate_depth_compare | ctrl_texture_format_convert)) == ctrl_emulate_depth_compare;
 		}
 
 		// "PORTPSD1", u32 record size, u32 count, char subdir[32], count x { char name[80]; u8 data[record size]; }
-		std::set<u64> seed_programs(const fs::path& root, bool (*pred)(const pipeline_record&))
+		std::vector<pipeline_record> seed_records(const fs::path& root)
 		{
-			std::set<u64> out;
+			std::vector<pipeline_record> out;
 			std::ifstream f(seed_file(root), std::ios::binary);
 			if (!f) return out;
 			const std::string b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -365,9 +365,48 @@ namespace shaderscan
 			{
 				pipeline_record r;
 				std::memcpy(&r, b.data() + pos + name_len, size);
-				if (pred(r)) out.insert(r.fragment_program_hash);
+				out.push_back(r);
 			}
 			return out;
+		}
+
+		std::set<u64> seed_programs(const fs::path& root, bool (*pred)(const pipeline_record&))
+		{
+			std::set<u64> out;
+			for (const auto& r : seed_records(root))
+				if (pred(r)) out.insert(r.fragment_program_hash);
+			return out;
+		}
+
+		// Texture dimensions: RPCS3 leaves a referenced unit at 0 when the material binds no texture there
+		// (RSXGraphEngine.cpp, !tex.enabled()), and a unit's 2D / cube / 3D type is the material's. The profile only has
+		// per-unit type counts, so the texture-dimension words pipeline records show for a program (shared list, and
+		// recorded play unless --learn -) are added to its combinations.
+		void add_record_td(std::map<u64, std::set<u32>>& m, const pipeline_record& r)
+		{
+			if (r.fp_shadow_textures || r.fp_redirected_textures || r.fp_multisampled_textures) return;
+			m[r.fragment_program_hash].insert(r.fp_texture_dimensions);
+		}
+
+		std::map<u64, std::set<u32>> seed_tds(const fs::path& root)
+		{
+			std::map<u64, std::set<u32>> m;
+			for (const auto& r : seed_records(root)) add_record_td(m, r);
+			return m;
+		}
+
+		// in the stamp: --check rescans when the shared list's texture-dimension words change; no line without a list
+		std::string td_line(const fs::path& root)
+		{
+			const auto m = seed_tds(root);
+			if (m.empty()) return {};
+			u64 h = 1469598103934665603ull;
+			size_t n = 0;
+			for (const auto& [fp, tds] : m)
+				for (u32 t : tds) { h ^= fp; h *= 1099511628211ull; h ^= t; h *= 1099511628211ull; n++; }
+			char b[64];
+			std::snprintf(b, sizeof(b), "tdrec v1 %zu %016llX", n, static_cast<unsigned long long>(h));
+			return b;
 		}
 
 		// in the stamp: --check rescans when the shared list's A2C programs change (only used with MSAA off); v2 = 1.0.9 centroid variants
@@ -382,10 +421,12 @@ namespace shaderscan
 			return b;
 		}
 
-		// in the stamp: --check rescans when the shared list's EQUAL-pass-without-format-convert programs change
+		// in the stamp: --check rescans when the shared list's EQUAL-pass-without-format-convert programs change; no line
+		// when it has none (R2), so those caches are not rescanned for nothing
 		std::string edc_line(const fs::path& root)
 		{
 			const std::set<u64> s = seed_programs(root, record_edc_plain);
+			if (s.empty()) return {};
 			u64 h = 1469598103934665603ull;
 			for (u64 x : s) { h ^= x; h *= 1099511628211ull; }
 			char b[64];
@@ -406,6 +447,7 @@ namespace shaderscan
 			std::set<u64> a2c_programs; // drawn with alpha to coverage (recorded play, shared list); empty with MSAA on
 			size_t a2c_from_seed = 0;
 			std::set<u64> edc_plain_programs; // drawn in the EQUAL pass without TEXTURE_FORMAT_CONVERT (recorded play, shared list)
+			std::map<u64, std::set<u32>> record_tds; // texture-dimension words per program (recorded play, shared list)
 
 		public:
 			const char* name() const override { return "rpcs3"; }
@@ -491,6 +533,14 @@ namespace shaderscan
 							if (!no_learn && record_edc_plain(r)) edc_plain_programs.insert(r.fragment_program_hash);
 					c.log("depth-EQUAL pass: %zu fragment programs drawn without format conversion (%zu from the shared list)\n", edc_plain_programs.size(), from_seed);
 				}
+				record_tds = seed_tds(keys_root);
+				{
+					const size_t from_seed = record_tds.size();
+					if (!no_learn)
+						for (const cache_contents* cc : { static_cast<const cache_contents*>(&recorded), learn })
+							for (const auto& r : cc->records) add_record_td(record_tds, r);
+					c.log("texture dimensions: %zu fragment programs with recorded dimension words (%zu from the shared list)\n", record_tds.size(), from_seed);
+				}
 				c.log("profile: %s%s, %zu textured / %zu untextured templates, %zu pipeline states\n", prof_name.c_str(),
 					(!no_learn && learn->records.size() >= 100) ? " + learned" : "", prof.textured.size(), prof.untextured.size(), prof.props.size());
 				return 0;
@@ -560,7 +610,10 @@ namespace shaderscan
 					const bool textured = fp.textures != 0;
 					const bool a2c = a2c_programs.count(fp.hash) != 0;
 					const bool edc_plain = edc_plain_programs.count(fp.hash) != 0;
-					const std::vector<u32> tds = textured ? td_combos(fp.textures, prof, TD) : std::vector<u32>{ 0 };
+					std::vector<u32> tds = textured ? td_combos(fp.textures, prof, TD) : std::vector<u32>{ 0 };
+					if (auto it = record_tds.find(fp.hash); textured && it != record_tds.end())
+						for (u32 t : it->second)
+							if (std::find(tds.begin(), tds.end(), t) == tds.end()) tds.push_back(t);
 					size_t vi;
 					if (auto it = fp_vp.find(fp.hash); it != fp_vp.end() && progs.vp_index.count(best(it->second))) vi = progs.vp_index[best(it->second)];
 					else vi = rr_vp++ % progs.vps.size();
@@ -716,7 +769,10 @@ namespace shaderscan
 					{
 						std::ofstream stamp(st_tmp, std::ios::trunc);
 						stamp << "shaderscan " << SHADERSCAN_VERSION << "\nfp " << res.fp_programs << "\nvp " << res.vp_programs << "\nvariants " << res.fp_variants
-							  << "\nentries " << res.entries_total << "\n" << k_ctrl_rev << "\n" << keys.line() << "\n" << a2c_line(keys, keys_root) << "\n" << edc_line(keys_root) << "\nroot " << u8str(keys_root) << "\n";
+							  << "\nentries " << res.entries_total << "\n" << k_ctrl_rev << "\n" << keys.line() << "\n" << a2c_line(keys, keys_root) << "\n";
+						if (const std::string e = edc_line(keys_root); !e.empty()) stamp << e << "\n";
+						if (const std::string e = td_line(keys_root); !e.empty()) stamp << e << "\n";
+						stamp << "root " << u8str(keys_root) << "\n";
 					}
 					fs::rename(st_tmp, out / stamp_name, ec);
 					if (ec) return c.fail("cannot write %s", u8str(out / stamp_name).c_str());
@@ -752,7 +808,7 @@ namespace shaderscan
 				int ver = 0;
 				if (!(f >> tool >> ver) || ver != SHADERSCAN_VERSION) return 1;
 				bool rev = false;
-				std::string stamped_keys, stamped_a2c, stamped_edc, root_line;
+				std::string stamped_keys, stamped_a2c, stamped_edc, stamped_td, root_line;
 				while (std::getline(f, l))
 				{
 					if (l == "nothing-found") return 0;
@@ -760,6 +816,7 @@ namespace shaderscan
 					if (l.rfind("keys ", 0) == 0) stamped_keys = l;
 					if (l.rfind("a2c ", 0) == 0) stamped_a2c = l;
 					if (l.rfind("edc ", 0) == 0) stamped_edc = l;
+					if (l.rfind("tdrec ", 0) == 0) stamped_td = l;
 					if (l.rfind("root ", 0) == 0) root_line = l.substr(5);
 				}
 				// --check only knows --out: read the settings of the root the run used (--game for an --out elsewhere)
@@ -767,7 +824,7 @@ namespace shaderscan
 				const bool have_root = !root_line.empty() && fs::is_directory(to_path(root_line.c_str()), ec);
 				const fs::path root = have_root ? to_path(root_line.c_str()) : port_keys_root(out, nullptr);
 				const port_keys now = read_port_keys_at(root);
-				const bool same_keys = stamped_keys == now.line() && stamped_a2c == a2c_line(now, root) && stamped_edc == edc_line(root);
+				const bool same_keys = stamped_keys == now.line() && stamped_a2c == a2c_line(now, root) && stamped_edc == edc_line(root) && stamped_td == td_line(root);
 				// a changed anti-aliasing / depth setting changes the keys the game asks for: rescan
 				return rev && same_keys ? 0 : 1;
 			}

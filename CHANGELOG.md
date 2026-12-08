@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.0.12 (unreleased)
+
+- `rpcs3` (R2/R3): texture-dimension words from pipeline records. RPCS3 leaves a referenced texture unit at 0 when
+  the material binds nothing there, and a unit's 2D / cube / 3D type is the material's; the profile only has per-unit
+  type counts. The `fp_texture_dimensions` values that pipeline records (shared list, recorded play unless
+  `--learn -`) show for a program are added to its texture-dimension combinations (records with shadow, redirected
+  or multisampled textures excluded). No hashes built in. The stamp gets a `tdrec` line (count and hash of the shared
+  list's words), so `--check` asks for one rescan and again when they change.
+
+## v1.0.11 (unreleased)
+
+- `rpcs3`: the stamp's `edc` line is written only when the shared list has depth-EQUAL programs without format
+  conversion (R3), so caches of games without them (R2) are not rescanned after the 1.0.10 update. Output unchanged.
+
 ## v1.0.10 (unreleased)
 
 - `rpcs3` (R2/R3): a depth-EQUAL polygon draw gets `EMULATE_DEPTH_COMPARE` (0x08000000, with "Emulate Special Depth
