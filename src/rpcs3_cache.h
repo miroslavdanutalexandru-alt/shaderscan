@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdio>
 #include <filesystem>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -73,6 +74,9 @@ namespace shaderscan
 		unsigned bad_jump_table = 0;   // unsorted, out of range or unterminated jump table
 		unsigned raw_fp = 0, raw_vp = 0, raw_unreferenced = 0;
 		std::vector<std::string> examples; // first few problems
+		// files the loader would reject or that are torn: pipeline entries failing any check above, raw programs
+		// that are empty, cut off (FP without its END, VP not whole instructions) and the entries using them
+		std::vector<std::filesystem::path> invalid;
 		bool ok() const { return files && accepted == files && !bad_name && !bad_program && !bad_jump_table; }
 	};
 	verify_report verify_cache(const std::filesystem::path& root, const std::string& version);
@@ -89,7 +93,12 @@ namespace shaderscan
 		u8 mrt = 1;
 		u64 weight = 0;
 		std::vector<int> props; // indices into profile::props, most used first
+		// uses per fragment-program class (the program's own static control bits, fp ctrl & 0xCE: KIL, 32-bit
+		// exports, depth export), so a program is given the pass states programs of its kind are drawn with
+		std::map<u32, u64> class_weight;
 	};
+
+	constexpr u32 fp_class_mask = 0xCE;
 
 	struct profile
 	{

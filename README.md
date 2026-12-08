@@ -66,6 +66,20 @@ game files ──► front end (per engine) ──► program_set (dedupe by RPC
 
    Each fragment program gets up to `--variants` state templates × `--td` texture-dimension combinations ×
    `--props` pipeline states. Every vertex program and output mask is emitted at least once.
+   RPCS3 sets two control bits from draw state, so the profile's templates that differ from a chosen one only in
+   them are added too (`rpcs3`): `EMULATE_DEPTH_COMPARE` (0x08000000, depth-EQUAL passes) always, and
+   `TEXTURE_FORMAT_CONVERT` (0x04000000, bound textures that need a format remap) when the template was used at least
+   half as often as the least used chosen one. Each keeps its own learned pipeline state.
+   **Pass class** (`rpcs3`): the fragment program's own control bits that mark the kind of pass (alpha kill / `KIL`,
+   depth export, 32-bit registers, ...; mask `0xCE`). The embedded profiles carry `W` lines
+   (`scripts\add_class_weights.py`) counting how often each template served each class in recorded play. After the
+   global top `--variants` (and siblings), each program also gets up to `--class-variants` templates its class was
+   drawn with that the global picks missed, so wider guesses go only where the pass type was seen.
+   When the port's settings turn MSAA off (an upscaler, `RSX_FSR` > 0, `R2_MSAA=0`, or `MSAA: Disabled` in
+   `rpcs3_config.yml`), multisampled templates are skipped: the game would never ask for them. This is a deliberate
+   change of the default output from v1.0.7 on (the ports enable an upscaler by default, which forces MSAA off).
+   The stamp records these settings (and `R2_HIGHP_Z` / `Force High Precision Z buffer`) plus the port root they came
+   from, so `--check` rescans when one changes, also for an `--out` outside the port.
 5. **Write** (`rpcs3`). It writes `raw\<hash>.fp` (exact guest ucode), `raw\<hash>.vp` (RSXVertexProgram data) and
    a 672-byte `pipeline_data` record per entry. The file name is built from the same four hashes RPCS3 uses (ucode
    hashes, `hash_struct(vk::pipeline_props)`, `hash_array(state params)`). Modification times are placed after every
@@ -104,7 +118,8 @@ does.
   state. It is learned from the recorded `.hlsl` files (`--learn`), the embedded `profiles\r1_profile.inc`, and a
   generic top-K (`--variants`, default 4). The VS gets plain, gf, and the MV forms when `RSX_FSR` > 0.
 - **Environment:** `RSX_RES_SCALE`, `RSX_FSR`, `RSX_FSR_REACTIVE`, `RSX_VS_STRICT`, `RSX_FOG`, `RSX_FLAT_SHADE`,
-  `RSX_TWO_SIDE_LIGHT`, `RSX_BORDER_COLOR`, `RSX_FP_EXTOPS` and `RSX_FP_RFL` are read like the runtime sees them
+  `RSX_TWO_SIDE_LIGHT`, `RSX_BORDER_COLOR`, `RSX_FP_EXTOPS`, `RSX_FP_RFL`, `RSX_FP_PRECISION`, `RSX_VTX_EXACT`,
+  `RSX_GUEST_SAMPLER`, `RSX_GUEST_SAMPLER_ADDR` and `RSX_S0_POINT` are read like the runtime sees them
   (`run.bat` / `settings.bat` `set` lines, then the process environment) and fingerprinted in the stamp, so changing
   the scale makes `--check` ask for a rescan. The stamp also records the motion-shader text revision (`mvtext`) and
   whether vertex shaders were strict (`vsstrict`).
@@ -129,6 +144,7 @@ shaderscan --game <port or USRDIR dir> --out <shader cache dir> [options]
   --variants <K>       state templates per fragment program (default 6; r1d3d12: 4)
   --props <N>          pipeline states per fragment variant (default 1)
   --td <M>             texture-dimension combinations per variant (default 2)
+  --class-variants <C> rpcs3: extra templates per program from its pass class (default 2, 0 = none)
   --cache-version <v>  pipeline directory version (default v1.95)
   --deep               scan every archived file, not only shader containers
   --dry-run            count only
@@ -136,6 +152,8 @@ shaderscan --game <port or USRDIR dir> --out <shader cache dir> [options]
   --progress           machine-readable progress on stdout (@progress/@done/@error lines)
   --check              exit 0 if the cache is already seeded by this version, 1 otherwise
   --verify <dir>       load a cache like the renderer does and re-derive every key; exit 0 when consistent
+  --prune-invalid <dir>  move entries that fail --verify's checks (torn/truncated) to <dir>_quarantine
+  --force              --prune-invalid: run even while the port's game exe is running
   --emit-profile <f> <symbol>   write the back end's profile learned from --learn as a C include
   -q                   quiet
   --version            print the release, the cache stamp version and the built-in back ends
@@ -168,8 +186,8 @@ Without `--progress`, human-readable progress goes to stderr as `[<phase>] <done
 ### Versions and stamps
 
 `shaderscan.stamp` in the output dir records `SHADERSCAN_VERSION` (currently **1**), the back end, and for
-`r1d3d12` the game root and environment fingerprint. `--check` exits 1 when that does not match, which makes a
-launcher rescan. `SHADERSCAN_VERSION` is only raised when the output changes; release numbers (`v1.0.0`, ...) can
+`r1d3d12` the game root and environment fingerprint, for `rpcs3` the control-bit variant revision (`ctrlvar`).
+`--check` exits 1 when that does not match, which makes a launcher rescan. `SHADERSCAN_VERSION` is only raised when the output changes; release numbers (`v1.0.0`, ...) can
 change without it, so updating the exe does not force a rescan. `shaderscan --version` prints both.
 
 ## Launcher contract
@@ -218,6 +236,15 @@ It then **re-derives the file name** from the raw programs and the record. Run o
 a check of shaderscan's hashing. Run on generated output, it shows RPCS3 will accept and correctly key every entry.
 `r1d3d12` re-derives every `.hlsl` key and recompiles each one, comparing against its `.dxbc`.
 
+`--prune-invalid <dir>` moves every entry that fails these checks (a short or torn record, a missing or torn raw
+program; `r1d3d12`: an empty file, a `.dxbc` whose container header or size is wrong, an `.hlsl` whose key does not
+re-derive) to `<dir>_quarantine\` with the same relative path. Nothing is deleted; an earlier quarantined copy is
+kept (the new one gets a `.1`, `.2`, ... suffix). The game writes entries in place, so files changed in the last 30 s,
+or whose size or time changes just before the move, are skipped, and it refuses to run while a game exe is running
+under `--game`, the port above it, or the port above the cache dir (the nearest parent with `run.bat` /
+`settings.bat` / `Launcher.exe`), unless `--force`. Paths are compared after resolving junctions and subst drives.
+Run it after a crash or a full disk tore the cache; run `--verify` afterwards to confirm.
+
 ## Results
 
 Measured on the Resistance ports with the user's own data. The recorded caches are the ones the games wrote while
@@ -250,6 +277,13 @@ cost of more entries to compile in the preload:
 | 6 / 2 (default) | 6.3 k | 970 / 1505 |
 | 12 / 2 | 12.3 k | 1289 / 1505 |
 | 24 / 4 | 24.1 k | 1362 / 1505 (saturates) |
+
+Control-bit siblings (v1.0.2, embedded profile, defaults, measured on another recorded cache):
+
+| game | fragment variants v1.0.1 → v1.0.2 | recorded pipelines with a generated FP state |
+|---|---|---|
+| R2 | 2382 → 3108 | 349 → 383 / 419 (83 → 91 %) |
+| R3 | 6311 → 9268 | 274 → 373 / 514 (53 → 73 %); `--variants 9` alone: 9268 variants, 344 / 514 |
 
 **r1d3d12** (R1, keys normalised to a 3× scale):
 

@@ -56,11 +56,26 @@ namespace shaderscan
 		// rsx_fsr.inc motion-vector shader text revision: stamps without it were seeded with an older text (keys the
 		// game never asks for), so --check asks for one rescan. 3 = 0.3.0-beta (MV pixel shader reads mv_k).
 		constexpr const char* k_mv_rev = "mvtext 3";
+		// Fragment translator text revision: stamps without it were seeded with the 0.3.0 translator, whose shadow
+		// compare text is not what the port builds since RFOM_SHADOW_TAPS (map-space taps), so --check asks for one
+		// rescan. 2 = map-space shadow taps (rsx_fp_shadow_desc exact / wrap_s / wrap_t). 4 = graphics accuracy pass
+		// (RSX_FP_PRECISION fp16 registers, RSX_VTX_EXACT GPU-fetch helpers, RSX_GUEST_SAMPLER_ADDR border units).
+		// 5 = RSX_FP_FINITE (the output NaN guard tests the bits).
+		constexpr const char* k_fp_rev = "fptext 5";
 		// Translator settings that change the generated text (rsx_fp_decompiler.c / vp_get_fp_pso / shc_compile_ex
 		// getenv calls).
 		const char* const k_env_keys[] = { "RSX_RES_SCALE", "RSX_FP_KSLOTS", "RSX_ALPHATEST", "FP_SWAP_RB", "RSX_FP_DEBUG", "RSX_FSR",
 			"RSX_FSR_REACTIVE", "RSX_FP_EXTOPS", "RSX_FP_RFL", "RSX_FOG", "RSX_FLAT_SHADE", "RSX_TWO_SIDE_LIGHT", "RSX_BORDER_COLOR",
-			"RSX_VS_STRICT" };
+			"RSX_VS_STRICT", "RSX_FP_PRECISION", "RSX_VTX_EXACT", "RSX_GUEST_SAMPLER", "RSX_GUEST_SAMPLER_ADDR", "RSX_S0_POINT",
+			"RSX_FP_FINITE" };
+		// Port switches that change which shader text the game asks for, appended to the stamp's env line only when
+		// set (so a default install keeps its stamp): RSX_FSR_MV_PRUNE picks the motion-vector VS text seeded here;
+		// the others change the draw-state variants (shadow taps / scale, clamp, mirror, texel-addressed sizes,
+		// shadow-map compare, fragment control) the game builds, which --learn re-learns from the recorded cache.
+		// Not here: frame generation, upscaler preset, output resolution, fps cap, audio (no shader text).
+		const char* const k_env_keys_ext[] = { "RSX_FSR_MV_PRUNE", "RFOM_SHADOW_TAPS", "RFOM_SHADOW_SCALE", "RSX_FP_CTRL_AUTO", "RSX_TEX_CLAMP",
+			"RSX_MIRROR", "RSX_NPOT_CLAMP", "RSX_UNNORM", "RSX_UNNORM_RTSIZE", "RSX_UNNORM_CLAMP", "RSX_SHADOWMAP", "RSX_ZETA_AS_COLOR",
+			"RSX_ZETA_KEYED" };
 
 		// ---- the game's environment: run.bat's / settings.bat's `set "K=V"` lines win over this process's ----------
 
@@ -91,11 +106,13 @@ namespace shaderscan
 			std::map<std::string, std::string> bat, env;
 			read_bat(root / "run.bat", bat);
 			read_bat(root / "settings.bat", bat);
-			for (const char* k : k_env_keys)
+			auto take = [&](const char* k)
 			{
 				if (auto it = bat.find(k); it != bat.end()) env[k] = it->second;
 				else if (const char* v = std::getenv(k)) env[k] = v;
-			}
+			};
+			for (const char* k : k_env_keys) take(k);
+			for (const char* k : k_env_keys_ext) take(k);
 			return env;
 		}
 
@@ -107,6 +124,8 @@ namespace shaderscan
 				auto it = env.find(k);
 				s += std::string(k) + "=" + (it != env.end() ? it->second : "") + ";";
 			}
+			for (const char* k : k_env_keys_ext)
+				if (auto it = env.find(k); it != env.end() && !it->second.empty()) s += std::string(k) + "=" + it->second + ";";
 			return s;
 		}
 
@@ -305,7 +324,14 @@ namespace shaderscan
 			char b[96];
 			if (v.cube_mask) { std::snprintf(b, sizeof(b), " c%X", v.cube_mask); s += b; }
 			for (int u = 0; u < 16; u++)
-				if (v.shadow[u][0]) { std::snprintf(b, sizeof(b), " s%d.%u.%u.%u", u, v.shadow[u][1], v.shadow[u][2], v.shadow[u][3]); s += b; }
+				if (v.shadow[u][0])
+				{
+					if (v.shadow_addr[u][0])
+						std::snprintf(b, sizeof(b), " s%d.%u.%u.%u.%u.%u", u, v.shadow[u][1], v.shadow[u][2], v.shadow[u][3], v.shadow_addr[u][1], v.shadow_addr[u][2]);
+					else
+						std::snprintf(b, sizeof(b), " s%d.%u.%u.%u", u, v.shadow[u][1], v.shadow[u][2], v.shadow[u][3]);
+					s += b;
+				}
 			for (int u = 0; u < 16; u++)
 				if (v.expand[u]) { std::snprintf(b, sizeof(b), " e%d.%u", u, v.expand[u]); s += b; }
 			for (int u = 0; u < 16; u++)
@@ -348,9 +374,14 @@ namespace shaderscan
 				case 'k': v.clamp_mask = u32(std::strtoul(p, nullptr, 16)); break;
 				case 'M': v.mirror_mask = u32(std::strtoul(p, nullptr, 16)); break;
 				case 's':
-					if (std::sscanf(p, "%u.%u.%u.%u", &a[0], &a[1], &a[2], &a[3]) != 4 || a[0] > 15) return false;
+				{
+					unsigned ws = 0, wt = 0;
+					const int got = std::sscanf(p, "%u.%u.%u.%u.%u.%u", &a[0], &a[1], &a[2], &a[3], &ws, &wt);
+					if ((got != 4 && got != 6) || a[0] > 15) return false;
 					v.shadow[a[0]][0] = 1; v.shadow[a[0]][1] = u8(a[1]); v.shadow[a[0]][2] = u8(a[2]); v.shadow[a[0]][3] = u8(a[3]);
+					if (got == 6) { v.shadow_addr[a[0]][0] = 1; v.shadow_addr[a[0]][1] = u8(ws); v.shadow_addr[a[0]][2] = u8(wt); }
 					break;
+				}
 				case 'e':
 					if (std::sscanf(p, "%u.%u", &a[0], &a[1]) != 2 || a[0] > 15) return false;
 					v.expand[a[0]] = u8(a[1]);
@@ -413,8 +444,30 @@ namespace shaderscan
 					const size_t b = h.find("float4 _rsx_shadow" + us + "(float3 coordinate)");
 					const size_t be = b == std::string::npos ? std::string::npos : h.find("\n}\n", b);
 					const std::string blk = b == std::string::npos ? std::string() : h.substr(b, be == std::string::npos ? std::string::npos : be - b);
-					v.shadow[u][2] = blk.find("float c0 = _rsx_shadow_cmp") != std::string::npos;
-					v.shadow[u][3] = blk.find("coordinate.xy / (size * rsx_shscale.xy)") != std::string::npos;
+					v.shadow[u][2] = blk.find("float c0 = _rsx_shadow_cmp") != std::string::npos ||
+						blk.find("float c0 = _rsx_shadow_tap") != std::string::npos;
+					v.shadow[u][3] = blk.find("coordinate.xy / (size * rsx_shscale.xy)") != std::string::npos ||
+						blk.find("coordinate.xy / (size * ") != std::string::npos;
+					// map-space taps (fp_shadow_exact): one address-mode body per axis
+					static const char* const addr_body[][2] = {
+						{ "1", "return ((t % n) + n) % n;" },
+						{ "2", "int m = ((t % (2 * n)) + 2 * n) % (2 * n); return m < n ? m : 2 * n - 1 - m;" },
+						{ "4", "return (t < 0 || t >= n) ? -1 : t;" },
+						{ "6", "return clamp(t < 0 ? -1 - t : t, 0, n - 1);" },
+						{ "7", "int m = t < 0 ? -1 - t : t; return m >= n ? -1 : m;" },
+						{ "3", "return clamp(t, 0, n - 1);" },
+					};
+					for (int ax = 0; ax < 2; ax++)
+					{
+						const std::string fn = std::string(ax ? "int _rsx_shadow_at" : "int _rsx_shadow_as") + us + "(int t, int n) { ";
+						const size_t fp = h.find(fn);
+						if (fp == std::string::npos) continue;
+						const size_t fe = h.find(" }\n", fp + fn.size());
+						const std::string body = h.substr(fp + fn.size(), fe == std::string::npos ? 0 : fe - fp - fn.size());
+						v.shadow_addr[u][0] = 1;
+						for (const auto& ab : addr_body)
+							if (body == ab[1]) v.shadow_addr[u][1 + ax] = u8(std::atoi(ab[0]));
+					}
 					sampled |= 1u << u;
 				}
 				if (h.find("TextureCube  rsx_tex" + us + " ") != std::string::npos || h.find("TextureCube rsx_tex" + us + " ") != std::string::npos ||
@@ -537,6 +590,11 @@ namespace shaderscan
 				if (std::sscanf(h.c_str() + s, "    size *= %lf", &x) == 1) return x;
 			}
 			if (h.find("coordinate.xy / (size * rsx_shscale.xy)") != std::string::npos) return 1.0; // unnormalized shadow at 1x
+			if (const size_t e = h.find("coordinate.xy / (size * "); e != std::string::npos)               // map-space taps
+			{
+				double x = 1.0;
+				if (std::sscanf(h.c_str() + e, "coordinate.xy / (size * %lf * rsx_shscale.xy)", &x) == 1) return x;
+			}
 			return 0.0;
 		}
 
@@ -562,6 +620,14 @@ namespace shaderscan
 				const size_t blk_end = h.find("\n}\n", after);
 				const size_t un = h.find("coordinate.xy / (size * rsx_shscale.xy)", after);
 				if (inv != 1.0 && un != std::string::npos && un < blk_end) h.insert(after, "    size *= " + g9(inv) + ";\n");
+			}
+			// map-space taps (fp_shadow_exact): the scale is inline, "(size * <inv> * rsx_shscale.xy)"
+			static const std::string ex = "coordinate.xy / (size * ";
+			for (size_t p = h.find(ex); p != std::string::npos; p = h.find(ex, p + 1))
+			{
+				const size_t a = p + ex.size(), e = h.find(" * rsx_shscale.xy)", a);
+				if (e == std::string::npos || h.find('\n', a) < e) continue;
+				h.replace(a, e - a, g9(inv));
 			}
 			return h;
 		}
@@ -590,6 +656,37 @@ namespace shaderscan
 			return f;
 		}
 
+		// rsx_d3d12_backend.c fp_set_unnorm with RSX_GUEST_SAMPLER_ADDR (default 1, needs RSX_GUEST_SAMPLER): a unit
+		// sampled through the game's own sampler (all but s0 under RSX_S0_POINT) gets BORDER from the sampler, so the
+		// shader border (rsx_sampb) stays only on mirror-once-border axes (mode 7). A variant learned from a cache made
+		// with ADDR=0 also has it on plain border axes (mode 4); an axis is mode 7 exactly when its mirror-once bit
+		// (bmirror bit 2 U / 3 V) is set. A unit left with no shader border goes back to the rsx_sampm mirror form
+		// the base pass gave it (bmirror then held the full mirror flags). Idempotent on ADDR=1 variants.
+		int env_int(const std::map<std::string, std::string>& env, const char* k, int def)
+		{
+			auto it = env.find(k);
+			return it != env.end() && !it->second.empty() ? std::atoi(it->second.c_str()) : def;
+		}
+		void gsamp_addr_fix(r1_fp_variant& v, bool s0pt)
+		{
+			for (int u = 0; u < 16; u++)
+			{
+				if (u == 0 && s0pt) continue;
+				const bool bu = (v.fpx >> (8 + u)) & 1u, bv = (v.fpx >> (32 + u)) & 1u;
+				if (!bu && !bv) continue;
+				const bool nu = bu && (v.bmirror[u] & 4u), nv = bv && (v.bmirror[u] & 8u);
+				if (!nu) v.fpx &= ~(1ull << (8 + u));
+				if (!nv) v.fpx &= ~(1ull << (32 + u));
+				if (nu || nv) continue;
+				if (v.bmirror[u])
+				{
+					v.mirror[u] = v.bmirror[u];
+					v.mirror_mask |= 1u << u;
+				}
+				v.bmirror[u] = 0;
+			}
+		}
+
 		// --emit-profile runs a dry scan; finish() hands the learned profile to this sink.
 		thread_local std::FILE* g_profile_sink = nullptr;
 		thread_local const char* g_profile_symbol = nullptr;
@@ -612,6 +709,11 @@ namespace shaderscan
 			void apply_env()
 			{
 				for (const char* k : k_env_keys)
+				{
+					auto it = env.find(k);
+					_putenv_s(k, it != env.end() ? it->second.c_str() : "");
+				}
+				for (const char* k : k_env_keys_ext)
 				{
 					auto it = env.find(k);
 					_putenv_s(k, it != env.end() ? it->second.c_str() : "");
@@ -728,6 +830,44 @@ namespace shaderscan
 
 				static char buf[R1_HLSL_CAP];
 				std::vector<u8> pad;
+				const bool fp_prec = env_int(env, "RSX_FP_PRECISION", 1) != 0;
+				const bool fp_fin = env_int(env, "RSX_FP_FINITE", 1) != 0;
+				const bool vtx_exact = env_int(env, "RSX_VTX_EXACT", 1) != 0;
+				const bool addr_fix = env_int(env, "RSX_GUEST_SAMPLER", 1) != 0 && env_int(env, "RSX_GUEST_SAMPLER_ADDR", 1) != 0;
+				const bool s0pt = env_int(env, "RSX_S0_POINT", 0) != 0;
+				// SHADERSCAN_KEYMAP=<file>: "old new" cache key pairs, the text before the accuracy switches (all off)
+				// against the text now, for re-keying pipeline seed lists (tools\shader_seed.py rekey). With
+				// RSX_FP_FINITE the old texts have the old guard, and the v1.0.5 text (accuracy on, old guard) is
+				// mapped too
+				std::FILE* keymap = nullptr;
+				if (const char* km = std::getenv("SHADERSCAN_KEYMAP"); km && *km) keymap = std::fopen(km, "w");
+				// seed lists also hold fragment keys recorded at another RSX_RES_SCALE: map those through the same
+				// rescale_text the learn step uses, one pair per scale found in the recorded cache
+				std::set<std::string> other_scales;
+				if (keymap)
+					for (const auto& r : rec_ps)
+						if (const double ri = recorded_res_inv(r.text); ri != 0.0 && g9(ri) != g9(res_inv)) other_scales.insert(g9(ri));
+				auto map_pair = [&](const char* target, const std::string& a, const std::string& b) {
+					if (!keymap) return;
+					const bool ps = std::strcmp(target, "ps_5_0") == 0;
+					if (ps)
+					{
+						std::fprintf(keymap, "%016llX %016llX\n", (unsigned long long)shc_key(target, a), (unsigned long long)shc_key(target, b));
+						for (const auto& s : other_scales)
+						{
+							const double inv = std::atof(s.c_str());
+							std::fprintf(keymap, "%016llX %016llX\n", (unsigned long long)shc_key(target, rescale_text(a, inv)),
+								(unsigned long long)shc_key(target, rescale_text(b, inv)));
+						}
+					}
+					else
+						for (int st = 0; st < 2; st++)
+						{
+							const bool sa = st && !strict_text(a).empty(), sb = st && !strict_text(b).empty();
+							std::fprintf(keymap, "%016llX %016llX\n", (unsigned long long)shc_key(target, a, sa),
+								(unsigned long long)shc_key(target, b, sb));
+						}
+				};
 				auto fp_text = [&](const fp_img& f, const r1_fp_variant& v, std::string& out) -> bool {
 					pad.assign(f.p, f.p + f.n);
 					pad.resize(f.n + 4096, 0);
@@ -758,7 +898,23 @@ namespace shaderscan
 								v.exp32 = x;
 								std::string t;
 								if (!fp_text(f, v, t)) continue;
-								if (rec_by_norm.count(shc_key("ps_5_0", t))) exact[f.h].insert(format_variant(v));
+								bool hit = rec_by_norm.count(shc_key("ps_5_0", t)) != 0;
+								if (!hit && fp_prec)
+								{
+									rsx_fp_precision_force = 0; // a cache made before RSX_FP_PRECISION
+									hit = fp_text(f, v, t) && rec_by_norm.count(shc_key("ps_5_0", t)) != 0;
+									rsx_fp_precision_force = -1;
+								}
+								// a cache made before RSX_FP_FINITE (with or without RSX_FP_PRECISION)
+								for (int pf = -1; !hit && fp_fin && pf <= (fp_prec ? 0 : -1); pf++)
+								{
+									rsx_fp_finite_force = 0;
+									rsx_fp_precision_force = pf;
+									hit = fp_text(f, v, t) && rec_by_norm.count(shc_key("ps_5_0", t)) != 0;
+									rsx_fp_precision_force = -1;
+									rsx_fp_finite_force = -1;
+								}
+								if (hit) exact[f.h].insert(format_variant(v));
 							}
 						}
 					}
@@ -826,11 +982,23 @@ namespace shaderscan
 						}
 						g++;
 					}
-					for (const auto& v : vs)
+					for (r1_fp_variant v : vs)
 					{
+						r1_fp_variant old = v;
+						if (addr_fix) gsamp_addr_fix(v, s0pt);
 						std::string t;
 						if (!fp_text(f, v, t)) continue;
-						fp_variants.insert(std::to_string(f.h) + format_variant(v));
+						if (keymap)
+						{
+							std::string o;
+							rsx_fp_finite_force = fp_fin ? 0 : -1;
+							rsx_fp_precision_force = 0;
+							if (fp_text(f, old, o)) map_pair("ps_5_0", o, t);
+							rsx_fp_precision_force = -1;
+							if (fp_fin && fp_text(f, v, o)) map_pair("ps_5_0", o, t);
+							rsx_fp_finite_force = -1;
+						}
+						if (!fp_variants.insert(std::to_string(f.h) + format_variant(v)).second) continue;
 						add("ps_5_0", std::move(t));
 					}
 					if ((++n & 15) == 0 || n == fimgs.size()) c.step("translate", n, unsigned(fimgs.size()));
@@ -854,6 +1022,32 @@ namespace shaderscan
 				// form (none for point sprites) and their motion-vector forms
 				auto add_vp = [&](std::string&& t, u32 vsx) {
 					size_t gl = 0;
+					if (keymap)
+					{
+						map_pair("vs_5_0", t, t);
+						if (!(vsx & 2u))
+						{
+							r1_vtx_exact_force = 0;
+							char* go = r1_gf_text(t.c_str(), nullptr);
+							r1_vtx_exact_force = -1;
+							char* gn = r1_gf_text(t.c_str(), nullptr);
+							if (go && gn)
+							{
+								map_pair("vs_5_0", go, gn);
+								for (int pr = 0; pr < 2; pr++)
+								{
+									int pd = 0;
+									char* mo = r1_mv_vs_text(go, pr, &pd);
+									char* mn = r1_mv_vs_text(gn, pr, &pd);
+									if (mo && mn) map_pair("vs_5_0", mo, mn);
+									std::free(mo);
+									std::free(mn);
+								}
+							}
+							std::free(go);
+							std::free(gn);
+						}
+					}
 					if (!(vsx & 2u))
 						if (char* g = r1_gf_text(t.c_str(), &gl))
 						{
@@ -880,6 +1074,12 @@ namespace shaderscan
 							bool seen = rec_vs.count(vs_key(t, nullptr)) != 0;
 							if (!seen && !(f & 2u))
 								if (char* g = r1_gf_text(vbuf, nullptr)) { seen = rec_vs.count(vs_key(g, nullptr)) != 0; std::free(g); }
+							if (!seen && !(f & 2u) && vtx_exact)
+							{
+								r1_vtx_exact_force = 0; // recorded before RSX_VTX_EXACT
+								if (char* g = r1_gf_text(vbuf, nullptr)) { seen = rec_vs.count(vs_key(g, nullptr)) != 0; std::free(g); }
+								r1_vtx_exact_force = -1;
+							}
 							if (!seen) continue;
 							vsx_found++;
 							add_vp(std::move(t), f);
@@ -887,6 +1087,7 @@ namespace shaderscan
 						add_vp(std::string(buf), 0);
 					}
 				if (!rec_vsx.empty()) c.log("r1d3d12: %u recorded vertex program variants (clip planes / point sprites / back colours)\n", vsx_found);
+				if (keymap) std::fclose(keymap);
 				if (fsr)
 				{
 					// rsx_fsr.inc mv_init: the motion-vector pixel shader and its reactive-mask form
@@ -960,7 +1161,7 @@ namespace shaderscan
 					{
 						std::ofstream stamp(st_tmp, std::ios::trunc);
 						stamp << "shaderscan " << SHADERSCAN_VERSION << "\n" << k_backend_tag << "\nenv " << env_fingerprint(env) << "\nroot " << u8str(root) << "\nfp " << res.fp_programs
-							  << "\nvp " << res.vp_programs << "\nvariants " << res.fp_variants << "\nentries " << res.entries_total << "\n" << k_mv_rev << "\nvsstrict " << (strict ? 1 : 0) << "\n";
+							  << "\nvp " << res.vp_programs << "\nvariants " << res.fp_variants << "\nentries " << res.entries_total << "\n" << k_mv_rev << "\n" << k_fp_rev << "\nvsstrict " << (strict ? 1 : 0) << "\n";
 					}
 					fs::rename(st_tmp, c.out / stamp_name, ec);
 					if (ec) return c.fail("cannot write %s", u8str(c.out / stamp_name).c_str());
@@ -1009,12 +1210,13 @@ namespace shaderscan
 				if (!(f >> tool >> ver) || ver != SHADERSCAN_VERSION) return 1;
 				std::getline(f, l);
 				std::string env_line, root_line;
-				bool mv_rev = false;
+				bool mv_rev = false, fp_rev = false;
 				int st = -1;
 				while (std::getline(f, l))
 				{
 					if (l == "nothing-found") return 0;
 					if (l == k_mv_rev) mv_rev = true;
+					if (l == k_fp_rev) fp_rev = true;
 					if (l.rfind("vsstrict ", 0) == 0) st = std::atoi(l.c_str() + 9);
 					if (l.rfind("env ", 0) == 0) env_line = l.substr(4);
 					if (l.rfind("root ", 0) == 0) root_line = l.substr(5);
@@ -1025,7 +1227,7 @@ namespace shaderscan
 				const fs::path root = !root_line.empty() && fs::is_directory(to_path(root_line.c_str()), ec) ? to_path(root_line.c_str()) : port_root(o, out);
 				// a new GPU vendor changes RSX_VS_STRICT's default, so every vertex shader key
 				const auto genv = game_env(root);
-				return !mv_rev || env_line != env_fingerprint(genv) || st != (vs_strict(genv) ? 1 : 0);
+				return !mv_rev || !fp_rev || env_line != env_fingerprint(genv) || st != (vs_strict(genv) ? 1 : 0);
 			}
 
 			int verify(const shaderscan_opts& o, const fs::path& dir, std::FILE* rep) override
@@ -1122,6 +1324,32 @@ namespace shaderscan
 				const bool ok = !mismatch && !bad_name && !differ && !fail;
 				std::fprintf(rep, "%s\n", ok ? "OK" : "FAILED");
 				return ok ? 0 : 1;
+			}
+
+			// shc_compile_ex loads <key>.dxbc as it is (the key is the only check), so a torn one fails pipeline
+			// creation every launch; without it the game compiles the shader again. A .hlsl whose key does not
+			// re-derive would make the precompile ("Rebuild shader cache") build the wrong bytecode for its key.
+			int invalid_files(const shaderscan_opts&, const fs::path& dir, std::vector<fs::path>& out) override
+			{
+				std::error_code ec;
+				for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+				{
+					u64 k;
+					const std::string ext = lower(u8str(it->path().extension()));
+					if ((ext != ".hlsl" && ext != ".dxbc") || !parse_key(u8str(it->path().stem()), k)) continue;
+					std::vector<u8> d;
+					if (!read_file(it->path(), d) || d.empty()) { out.push_back(it->path()); continue; }
+					if (ext == ".dxbc")
+					{
+						// DXBC container: "DXBC", 16-byte checksum, version, total size at byte 24
+						if (d.size() < 32 || std::memcmp(d.data(), "DXBC", 4) || le32(d.data() + 24) != d.size()) out.push_back(it->path());
+						continue;
+					}
+					const std::string t(d.begin(), d.end());
+					if (shc_key("ps_5_0", t) != k && shc_key("vs_5_0", t) != k && shc_key("vs_5_0", t, true) != k && shc_key("cs_5_0", t) != k)
+						out.push_back(it->path());
+				}
+				return 0;
 			}
 
 			int emit_profile(const shaderscan_opts& o, std::FILE* f, const char* symbol) override

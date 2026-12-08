@@ -49,6 +49,23 @@ static int fp_rfl_rpcs3(void)
     if (v < 0) { const char* e = getenv("RSX_FP_RFL"); v = e ? atoi(e) != 0 : 0; }
     return v;
 }
+/* RSX_FP_PRECISION (default 1): register precision as the RSX has it (RPCS3
+ * FragmentProgramDecompiler::SetDst / ClampValue with native half types).
+ * Every write to an H register goes through fp16 (finite values first clamped
+ * to +-65504, so the overflow cannot make a new Inf, as RPCS3's clamp16);
+ * OPDEST.prec 2 (fixed12) and 3 (fixed9) clamp the result to [-2,2] / [-1,1]
+ * with NaN -> 0, except for the opcodes RPCS3 exempts. 0 = the old fp32
+ * registers with only _sat applied. rsx_fp_precision_force >= 0 overrides the
+ * switch (shaderscan rebuilds the old text to match caches made before it). */
+int rsx_fp_precision_force = -1;
+int rsx_fp_finite_force = -1;
+static int fp_precision(void)
+{
+    static int v = -1;
+    if (rsx_fp_precision_force >= 0) return rsx_fp_precision_force;
+    if (v < 0) { const char* e = getenv("RSX_FP_PRECISION"); v = e ? atoi(e) != 0 : 1; }
+    return v;
+}
 
 /* ---- DWORD 0 (OPDEST) --------------------------------------------------- */
 #define FP_END              (1u << 0)
@@ -506,6 +523,74 @@ void rsx_fp_shadow_desc_from_texture(rsx_fp_shadow_desc* out, u32 format,
     out->func = (u8)func;
     out->linear = (u8)minlin;
     out->unnormalized = (u8)((format & 0x40u) != 0);
+    out->wrap_s = (u8)(address & 15u);
+    out->wrap_t = (u8)((address >> 8) & 15u);
+}
+
+/* One axis of an RSX texture address mode on integer texel t in [0, n).
+ * Returns -1 for a BORDER texel. */
+static const char* fp_shadow_addr_body(u32 mode)
+{
+    switch (mode) {
+    case 1: return "return ((t % n) + n) % n;";
+    case 2: return "int m = ((t % (2 * n)) + 2 * n) % (2 * n); return m < n ? m : 2 * n - 1 - m;";
+    case 4: return "return (t < 0 || t >= n) ? -1 : t;";
+    case 6: case 8: return "return clamp(t < 0 ? -1 - t : t, 0, n - 1);";
+    case 7: return "int m = t < 0 ? -1 - t : t; return m >= n ? -1 : m;";
+    default: return "return clamp(t, 0, n - 1);";   /* 3 clamp-to-edge, 5 clamp */
+    }
+}
+
+/* exact: taps addressed in the shadow map's own texel grid. The map can be
+ * the top-left sub-rect of a bigger depth buffer (rsx_shscale); the RSX
+ * applies the game's address mode at the MAP's edges, where the WRAP
+ * sampler path read neighbouring texels of whatever else that buffer held
+ * (or wrapped to the buffer's opposite edge) -- edge taps that changed from
+ * frame to frame: flickering shadow edges. */
+static void fp_shadow_exact(Out* p, u32 unit, const char* tex,
+                            const rsx_fp_shadow_desc* d)
+{
+    char text[1024];
+    snprintf(text, sizeof text,
+        "int _rsx_shadow_as%u(int t, int n) { %s }\n"
+        "int _rsx_shadow_at%u(int t, int n) { %s }\n"
+        "float _rsx_shadow_tap%u(int2 t, int2 n, float reference) {\n"
+        "    int x = _rsx_shadow_as%u(t.x, n.x), y = _rsx_shadow_at%u(t.y, n.y);\n"
+        "    if (x < 0 || y < 0) return 1.0;\n"
+        "    return _rsx_shadow_cmp%u(reference, %s.Load(int3(x, y, 0)).r);\n}\n"
+        "float4 _rsx_shadow%u(float3 coordinate) {\n"
+        "    float reference = saturate(coordinate.z);\n"
+        "    uint width, height; %s.GetDimensions(width, height);\n"
+        "    float2 size = float2(width, height);\n",
+        unit, fp_shadow_addr_body(d->wrap_s), unit, fp_shadow_addr_body(d->wrap_t),
+        unit, unit, unit, unit, tex, unit, tex);
+    out_puts(p, text);
+    if (d->unnormalized) {
+        snprintf(text, sizeof text,
+            "    float2 uv = coordinate.xy / (size * %.9g * rsx_shscale.xy);\n", fp_res_inv());
+        out_puts(p, text);
+    } else {
+        out_puts(p, "    float2 uv = coordinate.xy;\n");
+    }
+    out_puts(p, "    if (any(uv < 0.0) || any(uv > 1.0)) return (float4)1.0;\n"
+                "    int2 n = max(int2(size * rsx_shscale.xy + 0.5), int2(1, 1));\n");
+    if (!d->linear) {
+        snprintf(text, sizeof text,
+            "    return (float4)_rsx_shadow_tap%u(int2(floor(uv * float2(n))), n, reference);\n}\n", unit);
+        out_puts(p, text);
+        return;
+    }
+    snprintf(text, sizeof text,
+        "    float2 position = uv * float2(n) - 0.5;\n"
+        "    float2 base = floor(position); float2 fraction = position - base;\n"
+        "    int2 b = int2(base);\n"
+        "    float c0 = _rsx_shadow_tap%u(b, n, reference);\n"
+        "    float c1 = _rsx_shadow_tap%u(b + int2(1, 0), n, reference);\n"
+        "    float c2 = _rsx_shadow_tap%u(b + int2(0, 1), n, reference);\n"
+        "    float c3 = _rsx_shadow_tap%u(b + int2(1, 1), n, reference);\n"
+        "    return (float4)lerp(lerp(c0, c1, fraction.x), lerp(c2, c3, fraction.x), fraction.y);\n}\n",
+        unit, unit, unit, unit);
+    out_puts(p, text);
 }
 
 u32 rsx_fp_texture_units(const u8* ucode, u32 max_bytes)
@@ -543,10 +628,13 @@ static void fp_shadow_helper(Out* p, u32 unit, u32 cube_mask,
         "reference >= depth", "reference < depth", "reference != depth",
         "reference <= depth", "1.0" };
     snprintf(text, sizeof text,
-        "float _rsx_shadow_cmp%u(float reference, float depth) { return (float)(%s); }\n"
+        "float _rsx_shadow_cmp%u(float reference, float depth) { return (float)(%s); }\n",
+        unit, cmp[d->func]);
+    out_puts(p, text);
+    if (d->exact) { fp_shadow_exact(p, unit, tex, d); return; }
+    snprintf(text, sizeof text,
         "float4 _rsx_shadow%u(float3 coordinate) {\n"
-        "    float reference = saturate(coordinate.z);\n",
-        unit, cmp[d->func], unit);
+        "    float reference = saturate(coordinate.z);\n", unit);
     out_puts(p, text);
     if (d->linear || d->unnormalized) {
         snprintf(text, sizeof text, "    uint width, height; %s.GetDimensions(width, height);\n"
@@ -1208,6 +1296,29 @@ static int rsx_fp_decompile_internal(
             dest_mask(w0, m);
 
             const char* sat = (w0 & FP_OUT_SAT) ? " _v = saturate(_v);" : "";
+            /* RSX_FP_PRECISION: fp16 rounding of H destinations (not the
+             * packers, whose result is a bit pattern), then saturate or the
+             * fixed-point precision clamp (RPCS3 SetDst order). */
+            char precbuf[96];
+            if (fp_precision() && has_dest) {
+                const u32 prec = (w0 >> 22) & 3u;
+                const int packer = opcode == OP_PK4UB || opcode == OP_PKG || opcode == OP_PK4B ||
+                                   opcode == OP_PK2US || opcode == OP_PK2H;
+                const int exempt = opcode == OP_NRM || opcode == OP_MAX || opcode == OP_MIN ||
+                                   opcode == OP_COS || opcode == OP_SIN || opcode == OP_RFL ||
+                                   opcode == OP_FRC || opcode == OP_LIT || opcode == OP_LIF ||
+                                   opcode == OP_LG2 ||
+                                   (opcode == OP_MOV && dst_half && s0.half &&
+                                    s0.type == FP_REG_TYPE_TEMP);
+                const char* r16 = (dst_half && !packer) ? " _v = _rsx_f16(_v);" : "";
+                const char* pc = "";
+                if (!(w0 & FP_OUT_SAT) && !exempt && !packer) {
+                    if (prec == 2u) pc = " _v = _rsx_pclamp(_v, 2.0);";
+                    else if (prec == 3u) pc = " _v = _rsx_pclamp(_v, 1.0);";
+                }
+                snprintf(precbuf, sizeof precbuf, "%s%s%s", r16, sat, pc);
+                sat = precbuf;
+            }
             /* NV40 per-instruction result-scale modifier (SRC1 word bits
              * 28-30): 1/2/3 = *2/*4/*8, 5/6/7 = /2//4//8; applied to the
              * result BEFORE saturate (RPCS3 FragmentProgramDecompiler.cpp
@@ -1334,16 +1445,34 @@ static int rsx_fp_decompile_internal(
             out_puts(&o, "    { float4 _d = _rsx_dbg; _d.w = 1.0;"
                          " r[0] = _d; h[0] = _d; }\n");
     }
+    /* Non-finite output guard. The float form `(x == x)` only catches NaN, and
+     * FXC marks the blob refactoringAllowed, so the driver may fold it away.
+     * RSX_FP_FINITE (default on) tests the bits instead: NaN -> 0 as before.
+     * +-Inf passes through like on RSX (fp16 targets store Inf, 8-bit targets
+     * clamp it to 1 / 0 in the output conversion; RPCS3 adds no Inf guard).
+     * RSX_FP_FINITE=0 emits the old float compare (old shader keys);
+     * rsx_fp_finite_force >= 0 overrides it (shaderscan re-creating old text). */
+    static int fp_finite_env = -1;
+    if (fp_finite_env < 0) { const char* e = getenv("RSX_FP_FINITE"); fp_finite_env = (e && *e == '0') ? 0 : 1; }
+    const int fp_finite = rsx_fp_finite_force >= 0 ? rsx_fp_finite_force : fp_finite_env;
     if (targets == 1 && !depth_export) {
-        char tail[96];
+        char tail[512];
         /* Resistance port diagnostic: FP_SWAP_RB=1 swaps red/blue in every
          * single-target fragment program's output. */
         static int swap_rb = -1;
         if (swap_rb < 0) { const char* e = getenv("FP_SWAP_RB"); swap_rb = (e && *e != '0') ? 1 : 0; }
-        snprintf(tail, sizeof(tail),
-                 "    float4 _o = %s[0]%s;\n"
-                 "    return (_o == _o) ? _o : (float4)0;\n}\n", export_file,
-                 swap_rb ? ".bgra" : "");
+        if (fp_finite)
+            snprintf(tail, sizeof(tail),
+                     "    float4 _o = %s[0]%s;\n"
+                     "    float4 _of = ((asuint(_o) & 0x7FFFFFFFu) > 0x7F800000u) ? (float4)0 : _o;\n"
+                     /* a short return expression: the alpha-test / sRGB patchers rewrite it and cap it at 96 chars */
+                     "    return _of;\n}\n", export_file,
+                     swap_rb ? ".bgra" : "");
+        else
+            snprintf(tail, sizeof(tail),
+                     "    float4 _o = %s[0]%s;\n"
+                     "    return (_o == _o) ? _o : (float4)0;\n}\n", export_file,
+                     swap_rb ? ".bgra" : "");
         out_puts(&o, tail);
     } else {
         /* Multiple render targets. The NaN guard is per target: a poisoned
@@ -1351,17 +1480,28 @@ static int rsx_fp_decompile_internal(
          * are computed independently. */
         out_puts(&o, "    PSOutput _out;\n");
         for (u32 t = 0; t < targets; t++) {
-            char line[192];
-            snprintf(line, sizeof(line),
-                     "    float4 _o%u = %s[%u];\n"
-                     "    _out.t%u = (_o%u == _o%u) ? _o%u : (float4)0;\n",
-                     t, export_file, fp_export_reg[half_exports][t],
-                     t, t, t, t);
+            char line[512];
+            if (fp_finite)
+                snprintf(line, sizeof(line),
+                         "    float4 _o%u = %s[%u];\n"
+                         "    _out.t%u = ((asuint(_o%u) & 0x7FFFFFFFu) > 0x7F800000u) ? (float4)0 : _o%u;\n",
+                         t, export_file, fp_export_reg[half_exports][t],
+                         t, t, t);
+            else
+                snprintf(line, sizeof(line),
+                         "    float4 _o%u = %s[%u];\n"
+                         "    _out.t%u = (_o%u == _o%u) ? _o%u : (float4)0;\n",
+                         t, export_file, fp_export_reg[half_exports][t],
+                         t, t, t, t);
             out_puts(&o, line);
         }
+        /* depth: NaN -> 0; saturate() already maps +-Inf to 1 / 0 (RSX clamps depth) */
         if (depth_export)
-            out_puts(&o, "    float _d = r[1].z;\n"
-                         "    _out.depth = (_d == _d) ? saturate(_d) : 0.0;\n");
+            out_puts(&o, fp_finite
+                         ? "    float _d = r[1].z;\n"
+                           "    _out.depth = ((asuint(_d) & 0x7FFFFFFFu) > 0x7F800000u) ? 0.0 : saturate(_d);\n"
+                         : "    float _d = r[1].z;\n"
+                           "    _out.depth = (_d == _d) ? saturate(_d) : 0.0;\n");
         out_puts(&o, "    return _out;\n}\n");
     }
 
@@ -1397,6 +1537,18 @@ static int rsx_fp_decompile_internal(
             "#else\n"
             "#define _rsx_inv_w(p) (1.0 / (p).w)\n"
             "#endif\n");
+    /* RSX_FP_PRECISION helpers, only where the body uses them. */
+    if (strstr(o.p, "_rsx_f16("))
+        out_puts(&p,
+            "float4 _rsx_f16(float4 x) {\n"
+            "    const float4 q = f16tof32(f32tof16(clamp(x, -65504.0, 65504.0)));\n"
+            "    return ((asuint(x) & 0x7F800000u) != 0x7F800000u) ? q : x;\n"
+            "}\n");
+    if (strstr(o.p, "_rsx_pclamp("))
+        out_puts(&p,
+            "float4 _rsx_pclamp(float4 x, float m) {\n"
+            "    return ((asuint(x) & 0x7FFFFFFFu) > 0x7F800000u) ? (float4)0 : clamp(x, -m, m);\n"
+            "}\n");
     /* v125: the RSX window position. rsx_shscale.z = 1 when the guest's
      * SHADER_WINDOW origin is the bottom edge, .w = the window height (the
      * D3D12 backend writes both per draw; other backends leave them 0 = no

@@ -30,6 +30,9 @@ typedef struct r1_fp_variant {
      * border colour per unit (U axis bit 8+u, V axis bit 32+u), and the mirror flags rsx_sampb folds in per unit */
     uint64_t fpx;
     uint8_t bmirror[16];
+    /* rsx_fp_shadow_desc exact, wrap_s, wrap_t: the port's map-space shadow taps (RFOM_SHADOW_TAPS, default on since
+     * 0.3.2), which spell the guest's RSX address mode (1 wrap .. 8 mirror-once clamp) per axis into the text */
+    uint8_t shadow_addr[16][3];
 } r1_fp_variant;
 
 /* Fragment program -> HLSL exactly as vp_get_fp_pso builds it (debug hooks off). ucode is guest memory
@@ -40,6 +43,11 @@ int r1_fp_hlsl(const uint8_t* ucode, const r1_fp_variant* v, char* out, uint32_t
 int r1_vp_hlsl(const uint8_t* le_words, uint32_t bytes, char* out, uint32_t cap);
 /* The GPU-fetch vertex shader text (gf_make_text). malloc'd, NULL when the program has no VSInput main. */
 char* r1_gf_text(const char* hlsl, size_t* olen);
+/* -1 = the game's switch decides (RSX_VTX_EXACT / RSX_FP_PRECISION); 0 / 1 force the gf helper and fragment text
+ * form, so shaderscan can rebuild the text a cache made before those switches holds. */
+extern int r1_vtx_exact_force;
+extern int rsx_fp_precision_force;
+extern int rsx_fp_finite_force;
 /* rsx_ext_state.h rsx_vsx_patch: the clip-plane (1) / point-sprite (2) / back-colour (4) VS variant of a decompiled
  * program, in place. Returns 0, or -1 (anchors missing: the runtime then uses the plain program). */
 int r1_vsx_patch(char* hlsl, uint32_t cap, uint32_t flags);

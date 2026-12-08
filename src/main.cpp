@@ -40,6 +40,7 @@ static void usage()
 		"  --variants <K>       state templates per fragment program (default 6; r1d3d12: 4)\n"
 		"  --props <N>          pipeline states per fragment variant (default 1)\n"
 		"  --td <M>             texture-dimension combinations per variant (default 2)\n"
+		"  --class-variants <C> rpcs3: extra templates per program from its pass class (default 2, 0 = none)\n"
 		"  --cache-version <v>  pipeline directory version (default v1.95)\n"
 		"  --deep               scan every archived file, not only shader containers\n"
 		"  --dry-run            count only\n"
@@ -47,6 +48,9 @@ static void usage()
 		"  --progress           machine-readable progress on stdout (@progress/@done/@error lines)\n"
 		"  --check              exit 0 if the cache is already seeded by this version, 1 otherwise\n"
 		"  --verify <dir>       load a cache like the renderer does and re-derive every key; exit 0 when consistent\n"
+		"  --prune-invalid <dir>  move entries the renderer would reject or that are torn (truncated) to\n"
+		"                       <dir>_quarantine (same relative paths); -q lists only the totals. Skips files\n"
+		"                       changed in the last 30 s; refuses while the port's game exe runs unless --force\n"
 		"  --emit-profile <f> <symbol>   write the back end's profile learned from --learn as a C include\n"
 		"  -q                   quiet\n"
 		"  --version            print the release, the cache stamp version and the built-in back ends\n"
@@ -101,6 +105,7 @@ namespace
 		const char* emit_file = nullptr;
 		const char* emit_symbol = nullptr;
 		const char* verify_dir = nullptr;
+		const char* prune_dir = nullptr;
 		bool check = false;
 		for (int i = 1; i < argc; i++)
 		{
@@ -118,12 +123,15 @@ namespace
 			else if (a == "--variants") o.variants = std::atoi(next());
 			else if (a == "--props") o.props = std::atoi(next());
 			else if (a == "--td") o.td_max = std::atoi(next());
+		else if (a == "--class-variants") { o.class_variants = std::atoi(next()); if (!o.class_variants) o.class_variants = -1; }
 			else if (a == "--deep") o.deep = 1;
 			else if (a == "--dry-run") o.dry_run = 1;
 			else if (a == "--clean") o.clean = 1;
 			else if (a == "--check") check = true;
 			else if (a == "--progress") g_machine = true;
 			else if (a == "--verify") verify_dir = next();
+			else if (a == "--prune-invalid") prune_dir = next();
+			else if (a == "--force") o.force = 1;
 			else if (a == "-q") o.verbose = 0;
 			else if (a == "--emit-profile") { emit_file = next(); emit_symbol = next(); }
 			else if (a == "-h" || a == "--help") { usage(); return 0; }
@@ -164,6 +172,12 @@ namespace
 		}
 
 		if (check) return shaderscan_needs_run(o.out_dir);
+
+		if (prune_dir)
+		{
+			const int rc = shaderscan_prune_invalid(&o, prune_dir);
+			return rc < 0 ? SHADERSCAN_FAILED : rc;
+		}
 
 		if (verify_dir)
 		{

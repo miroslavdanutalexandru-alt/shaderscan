@@ -116,6 +116,58 @@ namespace shaderscan
 			return out;
 		}
 
+		// RSXGraphEngine.cpp sets these two fragment-control bits from state at draw time, so one program meets
+		// them in several combinations: TEXTURE_FORMAT_CONVERT when a bound texture needs a format remap (SNORM, sRGB,
+		// BX2 with format features, renormalisation), EMULATE_DEPTH_COMPARE for a polygon draw with depth func EQUAL.
+		constexpr u32 ctrl_texture_format_convert = 0x04000000u;
+		constexpr u32 ctrl_emulate_depth_compare = 0x08000000u;
+		constexpr u32 ctrl_runtime_bits = ctrl_texture_format_convert | ctrl_emulate_depth_compare;
+
+		struct pick
+		{
+			int index;        // template whose props are used
+			u32 ctrl_hi;
+			bool sibling;     // added for ctrl_runtime_bits (no BX2 forcing: the bit is what differs)
+		};
+
+		// The K most used templates, then the profile's other templates that differ from one of them only in
+		// ctrl_runtime_bits (same centroid / MRT): combinations seen in play, with their own learned state (so
+		// EMULATE_DEPTH_COMPARE comes with the depth-EQUAL pass's state). EMULATE_DEPTH_COMPARE-only siblings are cheap
+		// and always taken. A TEXTURE_FORMAT_CONVERT sibling adds a variant to every textured program, so it is taken only
+		// when it was used at least half as often as the least used base template.
+		// in the stamp: caches written before these variants existed are rescanned by --check
+		constexpr const char* k_ctrl_rev = "ctrlvar 2";
+		// Extra templates per fragment program from its pass class (W lines): the class's most used templates that the
+		// global top K + siblings did not already pick.
+		constexpr int k_class_variants = 2;
+
+		std::vector<pick> pick_templates(const std::vector<state_template>& list, int K, bool textured)
+		{
+			std::vector<pick> out;
+			for (int ti = 0; ti < K && ti < int(list.size()); ti++) out.push_back({ ti, list[size_t(ti)].ctrl_hi, false });
+			const size_t base = out.size();
+			u64 wmin = ~0ull;
+			for (size_t b = 0; b < base; b++) wmin = std::min(wmin, list[size_t(out[b].index)].weight);
+			for (size_t b = 0; b < base; b++)
+			{
+				const state_template& t = list[size_t(out[b].index)];
+				for (int j = 0; j < int(list.size()); j++)
+				{
+					const state_template& s = list[size_t(j)];
+					const u32 d = s.ctrl_hi ^ t.ctrl_hi;
+					if (!d || (d & ~ctrl_runtime_bits) || s.centroid != t.centroid || s.mrt != t.mrt) continue;
+					if ((d & ctrl_texture_format_convert) && (!textured || s.weight * 2 < wmin)) continue;
+					const bool dup = std::any_of(out.begin(), out.end(), [&](const pick& p)
+					{
+						const state_template& o = list[size_t(p.index)];
+						return p.ctrl_hi == s.ctrl_hi && o.centroid == s.centroid && o.mrt == s.mrt;
+					});
+					if (!dup) out.push_back({ j, s.ctrl_hi, true });
+				}
+			}
+			return out;
+		}
+
 		pipeline_record make_record(const vertex_program& vp, u32 vp_output, const fragment_program& fp, const fp_state& st, const props_blob& props)
 		{
 			pipeline_record r;
@@ -160,14 +212,111 @@ namespace shaderscan
 			return false;
 		}
 
+		// ---- the port's settings that change pipeline keys ------------------------------------------------------------
+		// R2/R3 (r2rsx_bridge.cpp): an upscaler (RSX_FSR > 0) or R2_MSAA=0 sets RPCS3's antialiasing_level to none, so no
+		// surface is multisampled and no fragment state carries ROP_MULTISAMPLED; otherwise rpcs3_config.yml's MSAA
+		// decides. R2_HIGHP_Z changes the depth format, so the render pass in every pipeline key. Frame generation, the
+		// upscaler preset, resolution, fps cap and audio change neither.
+		constexpr u32 ctrl_rop_multisampled = 0x10000000u;
+
+		struct port_keys
+		{
+			bool msaa = true;
+			bool highp_z = false;
+			std::string line() const { return std::string("keys msaa=") + (msaa ? "1" : "0") + " highp_z=" + (highp_z ? "1" : "0"); }
+		};
+
+		void read_bat_vars(const fs::path& p, std::map<std::string, std::string>& env)
+		{
+			std::ifstream f(p);
+			for (std::string l; std::getline(f, l);)
+			{
+				size_t i = l.find_first_not_of(" \t");
+				if (i == std::string::npos || lower(l.substr(i, 4)) != "set ") continue;
+				std::string kv = l.substr(i + 4);
+				kv.erase(0, kv.find_first_not_of(" \t"));
+				if (!kv.empty() && kv.front() == '"')
+				{
+					const size_t q = kv.find('"', 1);
+					kv = kv.substr(1, q == std::string::npos ? std::string::npos : q - 1);
+				}
+				const size_t eq = kv.find('=');
+				if (eq == std::string::npos || eq == 0) continue;
+				std::string k = kv.substr(0, eq);
+				if (k.rfind("CHILD_", 0) == 0) k = k.substr(6);
+				env[k] = kv.substr(eq + 1);
+			}
+		}
+
+		// port_native_parse_bool (the bridge's penv_bool): 1/on/true/yes, 0/off/false/no, any case; else -1
+		int parse_bool(std::string v)
+		{
+			v = lower(v);
+			v.erase(0, v.find_first_not_of(" \t"));
+			v.erase(v.find_last_not_of(" \t") + 1);
+			if (v == "1" || v == "on" || v == "true" || v == "yes") return 1;
+			if (v == "0" || v == "off" || v == "false" || v == "no") return 0;
+			return -1;
+		}
+
+		// The port root: out = <port>\shadercache\rpcs3\shaders_cache, else --game (an --out elsewhere, e.g. a test
+		// scan). Written to the stamp so --check (which only knows --out) reads the same settings.
+		fs::path port_keys_root(const fs::path& out, const char* game_dir)
+		{
+			std::error_code ec;
+			fs::path root = fs::absolute(out, ec).parent_path().parent_path().parent_path();
+			auto has_settings = [&](const fs::path& r)
+			{ return fs::exists(r / "settings.bat", ec) || fs::exists(r / "run.bat", ec) || fs::exists(r / "rpcs3_config.yml", ec); };
+			if (!has_settings(root) && game_dir && *game_dir && has_settings(to_path(game_dir))) root = fs::absolute(to_path(game_dir), ec);
+			return root;
+		}
+
+		// settings.bat / run.bat win over this process's environment, which wins over rpcs3_config.yml.
+		port_keys read_port_keys_at(const fs::path& root)
+		{
+			std::map<std::string, std::string> bat;
+			read_bat_vars(root / "run.bat", bat);
+			read_bat_vars(root / "settings.bat", bat);
+			auto get = [&](const char* k) -> std::string
+			{
+				if (auto it = bat.find(k); it != bat.end()) return it->second;
+				const char* v = std::getenv(k);
+				return v ? v : "";
+			};
+			port_keys k;
+			const std::string fsr = get("RSX_FSR"), msaa = lower(get("R2_MSAA"));
+			const int hz = parse_bool(get("R2_HIGHP_Z"));
+			bool cfg_msaa = true, cfg_hz = false;
+			{
+				std::ifstream y(root / "rpcs3_config.yml");
+				for (std::string l; std::getline(y, l);)
+				{
+					const size_t i = l.find_first_not_of(" \t");
+					if (i == std::string::npos) continue;
+					if (l.compare(i, 5, "MSAA:") == 0 && lower(l).find("disabled") != std::string::npos) cfg_msaa = false;
+					static const char hzk[] = "Force High Precision Z buffer:";
+					if (l.compare(i, sizeof(hzk) - 1, hzk) == 0) cfg_hz = parse_bool(l.substr(i + sizeof(hzk) - 1)) == 1;
+				}
+			}
+			if (std::atoi(fsr.c_str()) > 0) k.msaa = false;
+			else if (!msaa.empty()) k.msaa = !(msaa == "0" || msaa == "off" || msaa == "none");
+			else k.msaa = cfg_msaa;
+			k.highp_z = hz >= 0 ? hz != 0 : cfg_hz;
+			return k;
+		}
+
+		port_keys read_port_keys(const fs::path& out, const char* game_dir = nullptr) { return read_port_keys_at(port_keys_root(out, game_dir)); }
+
 		class rpcs3_backend final : public backend
 		{
 			std::string version;
-			int K = 6, N = 1, TD = 2;
+			int K = 6, N = 1, TD = 2, KC = k_class_variants;
 			cache_contents existing, recorded, learned_cache;
 			const cache_contents* learn = nullptr;
 			bool no_learn = false;
 			profile prof;
+			port_keys keys;
+			fs::path keys_root;
 
 		public:
 			const char* name() const override { return "rpcs3"; }
@@ -180,6 +329,7 @@ namespace shaderscan
 				K = o.variants > 0 ? o.variants : 6;
 				N = o.props > 0 ? o.props : 1;
 				TD = o.td_max > 0 ? o.td_max : 2;
+				KC = o.class_variants > 0 ? o.class_variants : o.class_variants < 0 ? 0 : k_class_variants;
 
 				// ---- existing cache + state profile
 				read_cache(out, version, existing);
@@ -222,6 +372,20 @@ namespace shaderscan
 				prof = base;
 				if (!no_learn && learn->records.size() >= 100) prof = merge_profiles(learn_profile(*learn), base);
 				if (prof.empty() || prof.props.empty()) return c.fail("no state profile: build with profiles\\*.inc or pass --learn <cache>");
+				keys_root = port_keys_root(out, o.game_dir);
+				keys = read_port_keys_at(keys_root);
+				if (!keys.msaa)
+				{
+					// no multisampled surface in this setup: those templates' entries would never be asked for
+					size_t dropped = 0;
+					for (auto* list : { &prof.textured, &prof.untextured })
+					{
+						const size_t n = list->size();
+						list->erase(std::remove_if(list->begin(), list->end(), [](const state_template& t) { return (t.ctrl_hi & ctrl_rop_multisampled) != 0; }), list->end());
+						dropped += n - list->size();
+					}
+					c.log("MSAA off (upscaler, R2_MSAA or rpcs3_config.yml): %zu multisampled templates skipped\n", dropped);
+				}
 				c.log("profile: %s%s, %zu textured / %zu untextured templates, %zu pipeline states\n", prof_name.c_str(),
 					(!no_learn && learn->records.size() >= 100) ? " + learned" : "", prof.textured.size(), prof.untextured.size(), prof.props.size());
 				return 0;
@@ -250,6 +414,38 @@ namespace shaderscan
 				auto best = [](const std::map<u64, unsigned>& m) { u64 b = 0; unsigned n = 0; for (auto& [h, k] : m) if (k > n) { n = k; b = h; } return b; };
 
 				// ---- variants
+				// The global top K (+ runtime-bit siblings), then up to KC templates the program's pass class (its static
+				// control bits: a KIL program gets its alpha-test / A2C passes, a depth-export one its own pass) was drawn
+				// with in recorded play and the global picks missed. Without class weights (old profiles): none.
+				const std::vector<pick> picks_tex = pick_templates(prof.textured, K, true), picks_untex = pick_templates(prof.untextured, K, false);
+				std::map<std::pair<bool, u32>, std::vector<pick>> class_picks;
+				auto by_class = [&](bool textured, u32 cls) -> const std::vector<pick>&
+				{
+					auto [it, fresh] = class_picks.try_emplace({ textured, cls });
+					if (fresh)
+					{
+						const std::vector<state_template>& list = textured ? prof.textured : prof.untextured;
+						std::vector<pick>& out = it->second;
+						out = textured ? picks_tex : picks_untex;
+						std::vector<std::pair<u64, int>> ranked;
+						for (int j = 0; j < int(list.size()); j++)
+							if (auto w = list[size_t(j)].class_weight.find(cls); w != list[size_t(j)].class_weight.end() && w->second) ranked.push_back({ w->second, j });
+						std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+						int added = 0;
+						for (const auto& [w, j] : ranked)
+						{
+							if (added >= KC) break;
+							const state_template& s = list[size_t(j)];
+							const bool dup = std::any_of(out.begin(), out.end(), [&](const pick& p)
+							{
+								const state_template& o = list[size_t(p.index)];
+								return p.ctrl_hi == s.ctrl_hi && o.centroid == s.centroid && o.mrt == s.mrt;
+							});
+							if (!dup) { out.push_back({ j, s.ctrl_hi, false }); added++; }
+						}
+					}
+					return it->second;
+				};
 				std::vector<entry> entries;
 				std::vector<std::vector<fp_state>> fp_states(progs.fps.size());
 				size_t rr_vp = 0;
@@ -257,17 +453,20 @@ namespace shaderscan
 				{
 					const fragment_program& fp = progs.fps[fi];
 					const bool textured = fp.textures != 0;
-					const auto& list = textured ? prof.textured : prof.untextured;
 					const std::vector<u32> tds = textured ? td_combos(fp.textures, prof, TD) : std::vector<u32>{ 0 };
 					size_t vi;
 					if (auto it = fp_vp.find(fp.hash); it != fp_vp.end() && progs.vp_index.count(best(it->second))) vi = progs.vp_index[best(it->second)];
 					else vi = rr_vp++ % progs.vps.size();
 					for (const auto& hs : fp.states)
-						for (int ti = 0; ti < K && ti < int(list.size()); ti++)
+					{
+						const std::vector<state_template>& list = textured ? prof.textured : prof.untextured;
+						const std::vector<pick>& picks = by_class(textured, hs.shader_ctrl & fp_class_mask);
+						for (int ti = 0; ti < int(picks.size()); ti++)
 						{
-							const state_template& t = list[size_t(ti)];
+							const state_template& t = list[size_t(picks[size_t(ti)].index)];
 							fp_state st;
-							st.ctrl = hs.shader_ctrl | t.ctrl_hi | ((textured && fp.bx2) ? 0x4000000u : 0u);
+							st.ctrl = hs.shader_ctrl | picks[size_t(ti)].ctrl_hi;
+							if (!picks[size_t(ti)].sibling && textured && fp.bx2) st.ctrl |= ctrl_texture_format_convert;
 							st.tcc = hs.texcoord_mask;
 							st.lighting = t.centroid ? u16(hs.centroid_mask << 1) : 0;
 							st.mrt = t.mrt;
@@ -279,6 +478,7 @@ namespace shaderscan
 									entries.push_back({ int((ti * N + pj) * int(tds.size()) + int(ci)), fi, fi, vi, progs.vps[vi].output_mask, st, t.props[size_t(pj)] });
 								}
 						}
+					}
 				}
 				// every vertex program (and output mask) at least once, ahead of everything else
 				size_t rr_fp = 0;
@@ -393,7 +593,7 @@ namespace shaderscan
 					{
 						std::ofstream stamp(st_tmp, std::ios::trunc);
 						stamp << "shaderscan " << SHADERSCAN_VERSION << "\nfp " << res.fp_programs << "\nvp " << res.vp_programs << "\nvariants " << res.fp_variants
-							  << "\nentries " << res.entries_total << "\n";
+							  << "\nentries " << res.entries_total << "\n" << k_ctrl_rev << "\n" << keys.line() << "\nroot " << u8str(keys_root) << "\n";
 					}
 					fs::rename(st_tmp, out / stamp_name, ec);
 					if (ec) return c.fail("cannot write %s", u8str(out / stamp_name).c_str());
@@ -425,10 +625,24 @@ namespace shaderscan
 			int needs_run(const fs::path& out) const override
 			{
 				std::ifstream f(out / stamp_name);
-				std::string tool;
+				std::string tool, l;
 				int ver = 0;
-				if (!(f >> tool >> ver)) return 1;
-				return ver != SHADERSCAN_VERSION;
+				if (!(f >> tool >> ver) || ver != SHADERSCAN_VERSION) return 1;
+				bool rev = false;
+				std::string stamped_keys, root_line;
+				while (std::getline(f, l))
+				{
+					if (l == "nothing-found") return 0;
+					if (l == k_ctrl_rev) rev = true;
+					if (l.rfind("keys ", 0) == 0) stamped_keys = l;
+					if (l.rfind("root ", 0) == 0) root_line = l.substr(5);
+				}
+				// --check only knows --out: read the settings of the root the run used (--game for an --out elsewhere)
+				std::error_code ec;
+				const bool have_root = !root_line.empty() && fs::is_directory(to_path(root_line.c_str()), ec);
+				const bool same_keys = stamped_keys == (have_root ? read_port_keys_at(to_path(root_line.c_str())) : read_port_keys(out)).line();
+				// a changed anti-aliasing / depth setting changes the keys the game asks for: rescan
+				return rev && same_keys ? 0 : 1;
 			}
 
 			int verify(const shaderscan_opts& o, const fs::path& dir, std::FILE* rep) override
@@ -444,6 +658,13 @@ namespace shaderscan
 				for (const auto& e : v.examples) std::fprintf(rep, "  ! %s\n", e.c_str());
 				std::fprintf(rep, "%s\n", v.ok() ? "OK" : "FAILED");
 				return v.ok() ? 0 : 1;
+			}
+
+			int invalid_files(const shaderscan_opts& o, const fs::path& dir, std::vector<fs::path>& out) override
+			{
+				const std::string ver = o.cache_version && *o.cache_version ? o.cache_version : "v1.95";
+				out = verify_cache(dir, ver).invalid;
+				return 0;
 			}
 
 			int emit_profile(const shaderscan_opts& o, std::FILE* f, const char* symbol) override

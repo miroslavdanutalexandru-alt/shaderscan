@@ -1,5 +1,91 @@
 # Changelog
 
+## v1.0.7 (unreleased)
+
+- `rpcs3` (R2/R3): per pass class (the fragment program's control bits `0xCE`: alpha kill, depth export, 32-bit
+  registers, ...) up to `--class-variants` (default 2) extra templates that class was drawn with, learned from
+  recorded play as `W` lines in `profiles\r2_profile.inc` and `r3_profile.inc` (`scripts\add_class_weights.py`).
+  Control revision `ctrlvar 2`: `--check` asks for one rescan.
+- `rpcs3`: the stamp records the port settings that change pipeline keys (MSAA from `RSX_FSR` / `R2_MSAA` /
+  `rpcs3_config.yml`; high-precision Z from `R2_HIGHP_Z`, else `Force High Precision Z buffer` in
+  `rpcs3_config.yml`, stamped as the parsed boolean) and the port root they were read from (`--game` for an `--out`
+  elsewhere), so `--check` reads the same settings and rescans when one changes.
+- `rpcs3`: **the default R2/R3 output changes on purpose.** When the settings force MSAA off (an upscaler, which the
+  ports turn on by default, or `R2_MSAA=0`), multisampled (`ROP_MULTISAMPLED`) templates are no longer written: the
+  game never asks for them. With MSAA on the output is the v1.0.6 set plus the class variants.
+- `r1d3d12`: the environment fingerprint also covers the translator switches that change shader text
+  (`RSX_FSR_MV_PRUNE`, `RFOM_SHADOW_TAPS`, `RFOM_SHADOW_SCALE`, `RSX_FP_CTRL_AUTO`, `RSX_TEX_CLAMP`, `RSX_MIRROR`,
+  `RSX_NPOT_CLAMP`, `RSX_UNNORM*`, `RSX_SHADOWMAP`, `RSX_ZETA_*`), read from the game's settings like the others.
+  Only set switches are added, so default stamps are unchanged. `RSX_FSR_MV_PRUNE` is now read from settings.bat too.
+- New `--prune-invalid <dir>`: moves torn or truncated cache entries (both back ends) to `<dir>_quarantine`. It skips
+  files changed in the last 30 s and any whose size or time changes before the move (the game writes entries in
+  place), refuses while a game exe under `--game` or the port root of either `--game` or the cache dir (junctions and
+  subst drives resolved) is running unless `--force`, and never overwrites an earlier
+  quarantined copy (`.1`, `.2`, ... suffix).
+
+## v1.0.6 (unreleased)
+
+`r1d3d12` back end (Resistance: Fall of Man): matches the port's `RSX_FP_FINITE` (default 1, wip/r1-fpfinite): the
+fragment output NaN guard tests the bits (`asuint`) so the driver cannot fold it; +-Inf passes through as on RSX.
+Every fragment shader's text and so cache key changes.
+
+- `third_party\rfom_translators`: `rsx_fp_decompiler.c` / `.h` from the port's wip/r1-fpfinite sources, with the
+  `rsx_fp_finite_force` hook. `RSX_FP_FINITE` is read from the game's settings like the other translator switches.
+- `--learn` also matches recorded fragment shaders made before `RSX_FP_FINITE` (with or without `RSX_FP_PRECISION`).
+- `SHADERSCAN_KEYMAP`: the old fragment texts carry the old guard, and the v1.0.5 text (accuracy switches on, old
+  guard) is mapped as well, so `tools\shader_seed.py rekey` moves a v1.0.5-keyed shared list.
+- Fragment text revision `fptext 5`: `--check` asks for one rescan.
+
+## v1.0.5 (unreleased)
+
+`r1d3d12` back end (Resistance: Fall of Man): matches the port's graphics accuracy pass (wip/accuracy-gfx), whose
+three new default-on switches change shader text and so cache keys. Without this every shader the scan seeded
+would miss and compile during play.
+
+- `third_party\rfom_translators`: `rsx_fp_decompiler.c` / `.h` from the port's wip/accuracy-gfx sources.
+  `RSX_FP_PRECISION` (default 1): H-register writes go through fp16 and prec 2/3 results are clamped.
+- GPU-fetch vertex shaders: `RSX_VTX_EXACT` (default 1) uses RPCS3's S1 and CMP scaling in the `vp_gf` helpers.
+- `RSX_GUEST_SAMPLER_ADDR` (default 1, with `RSX_GUEST_SAMPLER`): units sampled through the game's own sampler get
+  their border from it, so the shader border stays only on mirror-once-border axes (`RSX_S0_POINT` leaves unit 0
+  as before). Variants learned from older caches are converted.
+- All five switches are read from the game's settings like the other translator switches (`0` = the old text).
+- `--learn` also matches recorded fragment shaders made before `RSX_FP_PRECISION` (and GPU-fetch vertex shaders
+  made before `RSX_VTX_EXACT`), so an existing cache still teaches its states.
+- `SHADERSCAN_KEYMAP=<file>`: writes "old new" cache key pairs (the same program and state built with the three
+  switches off and as set now) for re-keying the port's shared shader list (`tools\shader_seed.py rekey`).
+  Fragment pairs are also written for every other `RSX_RES_SCALE` found in the `--learn` cache, so list entries
+  recorded at another resolution scale are re-keyed too.
+- Fragment text revision `fptext 4`: `--check` asks for one rescan of caches seeded by earlier versions.
+
+## v1.0.3 (2026-12-06)
+
+`r1d3d12` back end (Resistance: Fall of Man): matches the fragment shader text of the port's test/all-fixes builds
+(0.3.2+), where 15% of the port's shared shader list (`shaderseed\pso_seed_r1.txt`, 264 of 1732 pipelines, 60
+fragment shaders) could not be built from the game files and compiled during play instead.
+
+- `third_party\rfom_translators`: `rsx_fp_decompiler.c` / `.h` from the port's current sources. Shadow-map
+  compares now use the map-space taps (`RFOM_SHADOW_TAPS`, on by default in the port): the text spells the guest's
+  RSX address mode per axis, so a variant carries it (`s<unit>.<func>.<linear>.<unnorm>.<wrap_s>.<wrap_t>`; the
+  4-field form is the old text). `--learn` reads the modes back from recorded `.hlsl` files; `RSX_RES_SCALE`
+  rescaling handles the inline unnormalised size of the new text.
+- `profiles\r1_profile.inc` re-learned from a full playthrough cache (1971 states).
+- Measured with `--learn -` (embedded profile only, a fresh install): the port's shared shader list goes from
+  1468 / 1732 (84.8%) to 1728 / 1732 (99.8%) buildable pipelines. The 3 shaders left use texel-addressed sizes of
+  one window resolution.
+- The stamp gets an `fptext 2` line; `--check` asks for one rescan of R1 caches written without it.
+## v1.0.2 (2026-11-23)
+
+`rpcs3` back end (Resistance 2 / 3): fragment variants for the two control bits RPCS3 sets from draw state.
+
+- `EMULATE_DEPTH_COMPARE` (0x08000000, polygon draws with depth func EQUAL) and `TEXTURE_FORMAT_CONVERT`
+  (0x04000000, a bound texture needs a format remap) give one program several fragment keys. Templates of the
+  profile that differ from a chosen one only in these bits are now added, with their own learned pipeline state:
+  depth-compare ones always, format-convert ones when used at least half as often as the least used chosen template.
+  Embedded profiles: R2 2382 -> 3108 fragment variants, recorded pipelines with a generated fragment state 83 -> 91 %;
+  R3 6311 -> 9268, 53 -> 73 % (`--variants 9` alone gets 67 % for the same count).
+- The stamp gets a `ctrlvar 1` line. `--check` asks for a rescan of R2/R3 caches written without it (it only adds
+  the new entries). `SHADERSCAN_VERSION` stays 1, so R1 (`r1d3d12`) caches are not rescanned.
+
 ## v1.0.1 (2026-11-20)
 
 Matches the shader text and keys of Resistance: Fall of Man port v0.3.0-beta. The R2/R3 (`rpcs3`) back end is

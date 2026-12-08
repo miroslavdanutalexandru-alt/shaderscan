@@ -60,6 +60,10 @@ typedef struct shaderscan_opts
 	/* front-end discovery inside containers: "tables" (the engine's own index, byte-scan fallback), "scan"
 	 * (byte-scan only) or NULL/"both" (byte-scan plus tables, deduplicated) */
 	const char* discovery;
+	/* rpcs3: extra state templates per fragment program from its pass class (0 = default, < 0 = none) */
+	int class_variants;
+	/* --prune-invalid: run even while a game exe under the port root is running */
+	int force;
 } shaderscan_opts;
 
 /* One pipeline state in the selected back end's own record format (rpcs3: the 672-byte pipeline_storage record;
@@ -100,6 +104,11 @@ int shaderscan_needs_run(const char* out_dir);
 /* Re-derive every key of an existing cache with the back end opts->backend / auto picks for dir; prints a report
  * to stdout. 0 = consistent. */
 int shaderscan_verify(const shaderscan_opts* opts, const char* dir);
+
+/* Moves the entries of dir that fail the loader's checks or are torn (truncated by a crash or a full disk) to
+ * <dir>_quarantine, keeping their relative paths, and prints what was moved. 0 = done (also when nothing was
+ * invalid), SHADERSCAN_FAILED when the back end cannot check dir or a file could not be moved. */
+int shaderscan_prune_invalid(const shaderscan_opts* opts, const char* dir);
 
 /* Runtime harvest (src/ingest.cpp): analyse + hash one program exactly as RPCS3 does (FP: leading NOP slots are
  * skipped, the walk stops at END) and, when out_dir is set, store it as <out_dir>\raw\<hash>.fp/.vp if missing.

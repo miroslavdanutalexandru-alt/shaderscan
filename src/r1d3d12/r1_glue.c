@@ -114,6 +114,7 @@ int r1_fp_hlsl(const uint8_t* ucode, const r1_fp_variant* v, char* hlsl, uint32_
     for (int u = 0; u < 16; u++) {
         shadow[u].enabled = v->shadow[u][0]; shadow[u].func = v->shadow[u][1];
         shadow[u].linear = v->shadow[u][2]; shadow[u].unnormalized = v->shadow[u][3];
+        shadow[u].exact = v->shadow_addr[u][0]; shadow[u].wrap_s = v->shadow_addr[u][1]; shadow[u].wrap_t = v->shadow_addr[u][2];
         anyx |= v->expand[u]; anys |= shadow[u].enabled;
     }
     { static int ks = -1; if (ks < 0) { const char* e = getenv("RSX_FP_KSLOTS"); ks = e ? atoi(e) : 1; }
@@ -253,18 +254,44 @@ static const char s_gf_hlsl_helpers[] =
 "    return float4(c[0], c[1], c[2], c[3]);\n"
 "}\n";
 
+/* rsx_d3d12_backend.c gf_hlsl_helpers: RSX_VTX_EXACT (default 1) swaps the S1 and CMP lines for RPCS3's form;
+ * 0 keeps the old text. r1_vtx_exact_force >= 0 overrides (old-text re-creation). */
+int r1_vtx_exact_force = -1;
+static const char* gf_hlsl_helpers(size_t* len)
+{
+    static int env = -1;
+    static char exact[sizeof s_gf_hlsl_helpers + 256];
+    if (env < 0) { const char* e = getenv("RSX_VTX_EXACT"); env = e ? atoi(e) != 0 : 1; }
+    const int on = r1_vtx_exact_force >= 0 ? r1_vtx_exact_force : env;
+    if (on && !exact[0]) {
+        static const char s1_old[] = "(float)((int)(vp_be16(a + 2u * k) << 16) >> 16) / 32767.0;";
+        static const char s1_new[] = "((float)((int)(vp_be16(a + 2u * k) << 16) >> 16) + 0.5) / 32767.5;";
+        static const char cmp_old[] = "(float)x / 1023.0, (float)y / 1023.0, (float)z / 511.0, 1.0)";
+        static const char cmp_new[] = "(float)(x * 32) / 32767.0, (float)(y * 32) / 32767.0, (float)(z * 64) / 32767.0, 1.0)";
+        static char t[sizeof exact];
+        memcpy(t, s_gf_hlsl_helpers, sizeof s_gf_hlsl_helpers);
+        if (fp_str_replace(t, sizeof t, s1_old, s1_new) == 1 && fp_str_replace(t, sizeof t, cmp_old, cmp_new) == 1)
+            memcpy(exact, t, sizeof t);
+    }
+    if (on && exact[0]) { *len = strlen(exact); return exact; }
+    *len = sizeof s_gf_hlsl_helpers - 1;
+    return s_gf_hlsl_helpers;
+}
+
 char* r1_gf_text(const char* hlsl, size_t* olen)
 {
     if (!hlsl) return NULL;
     static const char sig[] = "VSOutput main(VSInput input) {";
     const char* m = strstr(hlsl, sig);
     if (!m) return NULL;
-    const size_t cap = strlen(hlsl) * 2 + sizeof s_gf_hlsl_helpers + 4096;
+    size_t hl;
+    const char* helpers = gf_hlsl_helpers(&hl);
+    const size_t cap = strlen(hlsl) * 2 + hl + 4096;
     char* out = (char*)malloc(cap);
     if (!out) return NULL;
     size_t o = 0;
     memcpy(out, hlsl, (size_t)(m - hlsl)); o = (size_t)(m - hlsl);
-    memcpy(out + o, s_gf_hlsl_helpers, sizeof s_gf_hlsl_helpers - 1); o += sizeof s_gf_hlsl_helpers - 1;
+    memcpy(out + o, helpers, hl); o += hl;
     static const char nsig[] = "VSOutput main(uint _vid : SV_VertexID) {";
     memcpy(out + o, nsig, sizeof nsig - 1); o += sizeof nsig - 1;
     for (const char* p = m + sizeof sig - 1; *p && o + 64 < cap; ) {

@@ -103,14 +103,21 @@ namespace shaderscan
 	{
 		verify_report v;
 		auto note = [&](const std::string& s) { if (v.examples.size() < 8) v.examples.push_back(s); };
-		std::set<std::string> raw_used, raw_all;
+		std::set<std::string> raw_used, raw_all, raw_torn;
 		std::error_code ec;
 		for (fs::directory_iterator it(root / "raw", ec), end; !ec && it != end; it.increment(ec))
 		{
 			const std::string n = u8str(it->path().filename());
 			raw_all.insert(n);
-			if (it->path().extension() == ".fp") v.raw_fp++;
+			const bool is_fp = it->path().extension() == ".fp";
+			if (is_fp) v.raw_fp++;
 			else if (it->path().extension() == ".vp") v.raw_vp++;
+			else continue;
+			std::vector<u8> d;
+			fp_info fi;
+			const bool torn = !read_all(it->path(), d) || (is_fp ? (d.empty() || !fp_analyse(d.data(), d.size(), fi) || fi.start != 0 || fi.length != d.size())
+															  : (d.size() < 16 || d.size() % 16));
+			if (torn) raw_torn.insert(n);
 		}
 		ec.clear();
 		std::vector<u8> vbuf, fbuf;
@@ -124,6 +131,7 @@ namespace shaderscan
 			{
 				v.bad_size++;
 				note(name + ": size " + std::to_string(data.size()));
+				v.invalid.push_back(it->path());
 				continue;
 			}
 			pipeline_record r;
@@ -140,8 +148,11 @@ namespace shaderscan
 			{
 				v.missing_raw++;
 				note(name + ": raw program missing");
+				v.invalid.push_back(it->path());
 				continue;
 			}
+			const size_t invalid_before = v.invalid.size();
+			if (raw_torn.count(vpn) || raw_torn.count(fpn)) v.invalid.push_back(it->path());
 			v.accepted++;
 
 			vertex_program vp;
@@ -158,6 +169,7 @@ namespace shaderscan
 			{
 				v.bad_program++;
 				note(name + ": program does not analyse");
+				if (v.invalid.size() == invalid_before) v.invalid.push_back(it->path());
 			}
 
 			bool jt_ok = true;
@@ -171,6 +183,7 @@ namespace shaderscan
 			{
 				v.bad_jump_table++;
 				note(name + ": jump table");
+				if (v.invalid.size() == invalid_before) v.invalid.push_back(it->path());
 			}
 
 			pipeline_record h = r;
@@ -181,9 +194,11 @@ namespace shaderscan
 			{
 				v.bad_name++;
 				note(name + ": recomputed " + record_file_name(h));
+				if (v.invalid.size() == invalid_before) v.invalid.push_back(it->path());
 			}
 		}
 		for (const auto& n : raw_all) v.raw_unreferenced += raw_used.count(n) ? 0u : 1u;
+		for (const auto& n : raw_torn) v.invalid.push_back(root / "raw" / n);
 		return v;
 	}
 
@@ -201,6 +216,7 @@ namespace shaderscan
 		using key_t = std::tuple<bool, u32, bool, u8>;
 		std::map<key_t, std::map<int, u64>> uses;
 		std::map<key_t, u64> weights;
+		std::map<key_t, std::map<u32, u64>> class_weights;
 		for (const auto& r : cache.records)
 		{
 			if (r.fp_shadow_textures || r.fp_redirected_textures || r.fp_multisampled_textures) continue; // depth-texture variants
@@ -210,6 +226,7 @@ namespace shaderscan
 			const int pi = out.add_props(pb);
 			const key_t key{ r.fp_texture_dimensions != 0, r.fp_ctrl & ~0xFFu, ((r.fp_lighting_flags >> 1) & 0x3FF) != 0, r.fp_mrt_count };
 			weights[key]++;
+			class_weights[key][r.fp_ctrl & fp_class_mask]++;
 			uses[key][pi]++;
 			for (int u = 0; u < 16; u++)
 			{
@@ -222,6 +239,7 @@ namespace shaderscan
 			state_template t;
 			std::tie(t.textured, t.ctrl_hi, t.centroid, t.mrt) = key;
 			t.weight = w;
+			t.class_weight = class_weights[key];
 			std::vector<std::pair<u64, int>> ps;
 			for (const auto& [pi, n] : uses[key]) ps.emplace_back(n, pi);
 			std::stable_sort(ps.begin(), ps.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -285,6 +303,16 @@ namespace shaderscan
 				}
 				out.props.push_back(p);
 			}
+			else if (l[0] == 'W')
+			{
+				// W <textured> <ctrl_hi> <centroid> <mrt> <class> <uses>: per-class weight of a T line above
+				unsigned tx, ctrl, cen, mrt, cls;
+				unsigned long long w;
+				if (std::sscanf(l, "W %u %x %u %u %x %llu", &tx, &ctrl, &cen, &mrt, &cls, &w) != 6) return false;
+				auto& list = tx ? out.textured : out.untextured;
+				for (auto& t : list)
+					if (t.ctrl_hi == ctrl && t.centroid == (cen != 0) && t.mrt == mrt) t.class_weight[cls] = w;
+			}
 			else if (l[0] == 'N')
 			{
 				unsigned long long n;
@@ -312,6 +340,11 @@ namespace shaderscan
 				for (int pi : t.props) std::fprintf(f, " %d", pi);
 				std::fprintf(f, "\",\n");
 			}
+		for (const auto* list : { &p.textured, &p.untextured })
+			for (const auto& t : *list)
+				for (const auto& [cls, w] : t.class_weight)
+					std::fprintf(f, "\t\"W %u %x %u %u %x %llu\",\n", t.textured ? 1u : 0u, t.ctrl_hi, t.centroid ? 1u : 0u, unsigned(t.mrt), cls,
+						static_cast<unsigned long long>(w));
 		for (int u = 0; u < 16; u++)
 			if (p.dims[u][1] | p.dims[u][2] | p.dims[u][3])
 				std::fprintf(f, "\t\"U %d %llu %llu %llu\",\n", u, static_cast<unsigned long long>(p.dims[u][1]),
@@ -341,6 +374,7 @@ namespace shaderscan
 				if (std::any_of(dst.begin(), dst.end(), [&](const state_template& x) { return same(x, t); })) continue;
 				state_template c = t;
 				c.weight = 0; // after every learned template, in the fallback's order
+				c.class_weight.clear();
 				for (int& pi : c.props) pi = out.add_props(b.props[pi]);
 				dst.push_back(std::move(c));
 			}
