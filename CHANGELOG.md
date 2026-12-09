@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.13 (unreleased)
+
+- `rpcs3`: the END-only fragment program (a single NOP|END slot, RPCS3 hash `0x100`) is written to `raw\` when the
+  port's shared list references it. Games bind it for depth-only draws (R2: 11 recorded pipelines), but 16 bytes are
+  too little to tell apart from data, so discovery never finds it. Only the program is written; the game's start-up
+  preload builds the shared list's exact records with it. No template entries are made for it, so the output of
+  other programs is unchanged; without such a reference the output is byte-identical to v1.0.12.
+- The stamp gets an `endfp v1` line when the shared list references it, so `--check` rescans a cache made before
+  the reference existed (or by v1.0.12 with the new list). No line otherwise; R1/R3 stamps are unchanged.
+
 ## v1.0.12 (unreleased)
 
 - `rpcs3` (R2/R3): texture-dimension words from pipeline records. RPCS3 leaves a referenced texture unit at 0 when

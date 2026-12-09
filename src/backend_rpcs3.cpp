@@ -434,6 +434,21 @@ namespace shaderscan
 			return b;
 		}
 
+		// The END-only fragment program (one NOP|END slot): games bind it for depth-only draws, but 16 bytes are too
+		// little to tell it apart from data, so discovery never finds it
+		const u8 end_only_fp[16] = { 0x00, 0x01 };
+
+		bool seed_has_end_only_fp(const fs::path& root)
+		{
+			return seed_programs(root, [](const pipeline_record&) { return true; }).count(fp_hash(end_only_fp, sizeof(end_only_fp))) != 0;
+		}
+
+		// in the stamp: a cache scanned before the shared list referenced it is rescanned; no line otherwise
+		std::string endfp_line(const fs::path& root)
+		{
+			return seed_has_end_only_fp(root) ? "endfp v1" : std::string();
+		}
+
 		class rpcs3_backend final : public backend
 		{
 			std::string version;
@@ -760,6 +775,23 @@ namespace shaderscan
 				}
 				c.step("write", n, unsigned(todo.size()));
 
+				// The END-only fragment program, written only when the shared list references it; the game's start-up
+				// preload then builds those exact records.
+				{
+					const u64 h = fp_hash(end_only_fp, sizeof(end_only_fp));
+					if (seed_has_end_only_fp(keys_root) && !progs.fp_index.count(h) && !existing.raw_fp.count(h))
+					{
+						char hn[40];
+						std::snprintf(hn, sizeof(hn), "%llX.fp", static_cast<unsigned long long>(h));
+						if (!o.dry_run && !fs::exists(raw / hn, ec))
+						{
+							manifest << "R raw/" << hn << std::endl;
+							if (!write_bytes(tmp, raw / hn, end_only_fp, sizeof(end_only_fp))) return c.fail("cannot write %s", u8str(raw / hn).c_str());
+						}
+						c.log("END-only fragment program %s: referenced by the shared list, written\n", hn);
+					}
+				}
+
 				if (!o.dry_run)
 				{
 					manifest.close();
@@ -772,6 +804,7 @@ namespace shaderscan
 							  << "\nentries " << res.entries_total << "\n" << k_ctrl_rev << "\n" << keys.line() << "\n" << a2c_line(keys, keys_root) << "\n";
 						if (const std::string e = edc_line(keys_root); !e.empty()) stamp << e << "\n";
 						if (const std::string e = td_line(keys_root); !e.empty()) stamp << e << "\n";
+						if (const std::string e = endfp_line(keys_root); !e.empty()) stamp << e << "\n";
 						stamp << "root " << u8str(keys_root) << "\n";
 					}
 					fs::rename(st_tmp, out / stamp_name, ec);
@@ -808,7 +841,7 @@ namespace shaderscan
 				int ver = 0;
 				if (!(f >> tool >> ver) || ver != SHADERSCAN_VERSION) return 1;
 				bool rev = false;
-				std::string stamped_keys, stamped_a2c, stamped_edc, stamped_td, root_line;
+				std::string stamped_keys, stamped_a2c, stamped_edc, stamped_td, stamped_endfp, root_line;
 				while (std::getline(f, l))
 				{
 					if (l == "nothing-found") return 0;
@@ -817,6 +850,7 @@ namespace shaderscan
 					if (l.rfind("a2c ", 0) == 0) stamped_a2c = l;
 					if (l.rfind("edc ", 0) == 0) stamped_edc = l;
 					if (l.rfind("tdrec ", 0) == 0) stamped_td = l;
+					if (l.rfind("endfp ", 0) == 0) stamped_endfp = l;
 					if (l.rfind("root ", 0) == 0) root_line = l.substr(5);
 				}
 				// --check only knows --out: read the settings of the root the run used (--game for an --out elsewhere)
@@ -824,7 +858,7 @@ namespace shaderscan
 				const bool have_root = !root_line.empty() && fs::is_directory(to_path(root_line.c_str()), ec);
 				const fs::path root = have_root ? to_path(root_line.c_str()) : port_keys_root(out, nullptr);
 				const port_keys now = read_port_keys_at(root);
-				const bool same_keys = stamped_keys == now.line() && stamped_a2c == a2c_line(now, root) && stamped_edc == edc_line(root) && stamped_td == td_line(root);
+				const bool same_keys = stamped_keys == now.line() && stamped_a2c == a2c_line(now, root) && stamped_edc == edc_line(root) && stamped_td == td_line(root) && stamped_endfp == endfp_line(root);
 				// a changed anti-aliasing / depth setting changes the keys the game asks for: rescan
 				return rev && same_keys ? 0 : 1;
 			}
