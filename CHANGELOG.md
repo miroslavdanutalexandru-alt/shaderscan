@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.0.13 (unreleased)
+## v1.0.13 (2026-12-10)
 
 - `rpcs3`: the END-only fragment program (a single NOP|END slot, RPCS3 hash `0x100`) is written to `raw\` when the
   port's shared list references it. Games bind it for depth-only draws (R2: 11 recorded pipelines), but 16 bytes are
